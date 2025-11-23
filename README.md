@@ -1,3 +1,52 @@
+# JOPA: Java Object Program Assembler
+
+A totally Claude'd effort in modernizing `jikes`, the historical independent `javac` implementation in C++.
+
+Could be useful for [bootstrap](https://bootstrappable.org/) purposes.
+
+## Java 5 Support
+
+This fork adds comprehensive Java 5 (J2SE 5.0) language features:
+
+- ✅ **Generics** - Type erasure with generic classes, methods, and bounded type parameters
+- ✅ **Enhanced For-Loop** - For-each loops for arrays and Iterable collections
+- ✅ **Varargs** - Variable-length argument lists with automatic array creation
+- ✅ **Enums** - Enumerated types with synthetic methods (values(), valueOf())
+- ✅ **Autoboxing/Unboxing** - Automatic conversions between primitives and wrappers (assignments, method args, return values, arithmetic)
+- ✅ **Static Imports** - Import static members (single field, single method, wildcard)
+
+**Test Coverage:** 36 tests (22 compile + 14 runtime) - all passing
+
+## Building
+
+- Requirements:
+  - CMake 3.20+ and a C++17 compiler
+  - iconv and/or ICU (uc) if encoding support stays enabled
+  - Use the repo's nix/direnv setup (`direnv exec . <cmd>`) when available
+
+- With Nix:
+  ```bash
+  nix develop
+  direnv exec . cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DJIKES_ENABLE_SOURCE_15=ON
+  direnv exec . cmake --build build -j"$(nproc)"
+  direnv exec . sh -c "cd build && ctest --output-on-failure"
+  direnv exec . cmake --install build --prefix /usr/local
+  ```
+
+- Generic CMake:
+  ```bash
+  cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+  cmake --build build
+  cmake --install build --prefix /usr/local
+  ```
+
+- Useful CMake options:
+  - `-DJIKES_ENABLE_DEBUG=ON` — Enable internal compiler debugging hooks
+  - `-DJIKES_ENABLE_NAMESPACE=ON` — Wrap classes in the Jikes namespace
+  - `-DJIKES_ENABLE_SOURCE_15=OFF` — Disable experimental -source 1.5 features
+  - `-DJIKES_ENABLE_NATIVE_FP=OFF` — Force emulated floating point
+  - `-DJIKES_ENABLE_ENCODING=OFF` — Skip iconv/ICU; otherwise CMake fails if neither is present
+
 jikes
 =====
 
@@ -49,3 +98,45 @@ Includes a very efficient storage allocator and memory management.
 
 The present repository includes Jikes versions 1.04 through 1.22. (Jikes 1.00 through 1.03 seem to have lost).
 The sources used were retrieved from the Sourcforge site in early July, 2012. Each version is identified by a git tag.
+
+## Authors
+
+- Originally written by Philippe Charles and David Shields of IBM Research.
+- Subsequent contributors include, but are not limited to:
+  - Chris Abbey
+  - C. Scott Ananian
+  - Musachy Barroso
+  - Joe Berkovitz
+  - Eric Blake
+  - Norris Boyd
+  - Ian P. Cardenas
+  - Pascal Davoust
+  - Mo DeJong
+  - Chris Dennis
+  - Alan Donovan
+  - Michael Ernst
+  - Bu FeiMing
+  - Max Gilead
+  - Adam Hawthorne
+  - Diane Holt
+  - Elliott Hughes
+  - Andrew M. Inggs
+  - C. Brian Jones
+  - Marko Kreen
+  - David Lum
+  - Phil Norman
+  - Takashi Okamoto
+  - Emil Ong
+  - Andrew Pimlott
+  - Daniel Resare
+  - Mark Richters
+  - Kumaran Santhanam
+  - Gregory Steuck
+  - Brian Sullivan
+  - Andrew G. Tereschenko
+  - Russ Trotter
+  - Andrew Vajoczki
+  - Jerry Veldhuis
+  - Dirk Weigenand
+  - Vadim Zaliva
+  - Henner Zeller

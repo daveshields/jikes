@@ -32,6 +32,20 @@ void ByteCode::GenerateCode()
     }
 
     //
+    // Process enum constants as static final fields.
+    //
+    if (class_body -> owner && class_body -> owner -> EnumDeclarationCast())
+    {
+        AstEnumDeclaration* enum_decl = class_body -> owner -> EnumDeclarationCast();
+        for (i = 0; i < enum_decl -> NumEnumConstants(); i++)
+        {
+            AstEnumConstant* enum_constant = enum_decl -> EnumConstant(i);
+            if (enum_constant -> field_symbol)
+                DeclareField(enum_constant -> field_symbol);
+        }
+    }
+
+    //
     // Process instance variables.  We separate constant fields from others,
     // because in 1.4 or later, constant fields are initialized before the
     // call to super() in order to obey semantics of JLS 13.1.
@@ -120,6 +134,59 @@ void ByteCode::GenerateCode()
         BeginMethod(method_index, class_literal_sym);
         GenerateClassAccessMethod();
         EndMethod(method_index, class_literal_sym);
+    }
+
+    //
+    // Generate bridge methods for generic covariant overrides
+    //
+    for (i = 0; i < unit_type -> NumMethodSymbols(); i++)
+    {
+        MethodSymbol* method = unit_type -> MethodSym(i);
+        if (method -> NumGeneratedBridges() > 0)
+        {
+            for (unsigned j = 0; j < method -> NumGeneratedBridges(); j++)
+            {
+                MethodSymbol* bridge = method -> GeneratedBridge(j);
+                int method_index = methods.NextIndex();
+                BeginMethod(method_index, bridge);
+                GenerateBridgeMethod(bridge);
+                EndMethod(method_index, bridge);
+            }
+        }
+    }
+
+    //
+    // Generate enum synthetic methods (values(), valueOf())
+    //
+    if (unit_type -> IsEnum())
+    {
+        // Find values() method
+        NameSymbol* values_name = control.FindOrInsertName(L"values", 6);
+        MethodSymbol* values_method = unit_type -> FindMethodSymbol(values_name);
+        if (values_method)
+        {
+            int method_index = methods.NextIndex();
+            BeginMethod(method_index, values_method);
+            GenerateEnumValuesMethod();
+            EndMethod(method_index, values_method);
+        }
+
+        // Find valueOf(String) method
+        NameSymbol* valueOf_name = control.FindOrInsertName(L"valueOf", 7);
+        for (i = 0; i < unit_type -> NumMethodSymbols(); i++)
+        {
+            MethodSymbol* method = unit_type -> MethodSym(i);
+            if (method -> Identity() == valueOf_name &&
+                method -> NumFormalParameters() == 1 &&
+                method -> FormalParameter(0) -> Type() == control.String())
+            {
+                int method_index = methods.NextIndex();
+                BeginMethod(method_index, method);
+                GenerateEnumValueOfMethod();
+                EndMethod(method_index, method);
+                break;
+            }
+        }
     }
 
     //
@@ -461,6 +528,21 @@ void ByteCode::BeginMethod(int method_index, MethodSymbol* msym)
     }
 
     //
+    // Add Signature attribute for generic methods
+    //
+    if (msym -> NumTypeParameters() > 0)
+    {
+        msym -> SetGenericSignature(control);
+        if (msym -> GenericSignature())
+        {
+            SignatureAttribute* signature_attribute =
+                new SignatureAttribute(RegisterUtf8(control.Signature_literal),
+                                       RegisterUtf8(msym -> GenericSignature()));
+            methods[method_index] -> AddAttribute(signature_attribute);
+        }
+    }
+
+    //
     // here if need code and associated attributes.
     //
     if (! (msym -> ACC_ABSTRACT() || msym -> ACC_NATIVE()))
@@ -779,6 +861,12 @@ void ByteCode::DeclareLocalVariable(AstVariableDeclarator* declarator)
                 (AstExpression*) declarator -> variable_initializer_opt;
             assert(declarator -> variable_initializer_opt -> ExpressionCast());
             EmitExpression(expr);
+
+            // Java 5: Insert boxing/unboxing conversion if needed
+            TypeSymbol* expr_type = expr -> Type();
+            if (expr_type != type)
+                EmitCast(type, expr_type);
+
             //
             // Prior to JDK 1.5, VMs incorrectly complained if assigning an
             // array type into an element of a null expression (in other
@@ -3370,9 +3458,14 @@ TypeSymbol* ByteCode::MethodTypeResolution(AstExpression* base,
     // this is an accessor method, use the owner_type (since the base type
     // relates to the accessed expression, not the accessor method).
     //
+    // Java 5: For static imports, base is NULL but we should use owner_type,
+    // not unit_type, so the correct class is referenced in the bytecode.
+    //
     TypeSymbol* owner_type = msym -> containing_type;
     TypeSymbol* base_type = msym -> ACC_SYNTHETIC() ? owner_type
-        : base ? base -> Type() : unit_type;
+        : base ? base -> Type()
+        : msym -> ACC_STATIC() ? owner_type  // Java 5: static import
+        : unit_type;
     return owner_type == control.Object() ? owner_type : base_type;
 }
 
@@ -3520,6 +3613,302 @@ void ByteCode::GenerateClassAccessMethod()
         PutU2(RegisterLibraryMethodref(control.Throwable_initCauseMethod()));
     }
     PutOp(OP_ATHROW);
+}
+
+
+//
+// Generate bytecode for a bridge method.
+//
+// Bridge methods are synthetic methods generated for generic covariant overrides.
+// They have the erased signature of the superclass method and simply delegate
+// to the actual method with the specialized signature.
+//
+// Example:
+//   class Box<T> { T get() {...} }
+//   class StringBox extends Box<String> { String get() {...} }
+//
+// Bridge generated in StringBox:
+//   /* bridge */ Object get() { return this.get(); }  // calls String version
+//
+void ByteCode::GenerateBridgeMethod(MethodSymbol* bridge)
+{
+    assert(bridge -> IsBridge());
+    MethodSymbol* target = bridge -> BridgeTarget();
+    assert(target);
+
+    // Add minimal line number info for debuggers
+    line_number_table_attribute -> AddLineNumber(0, 0);
+
+    // Load 'this' if not static
+    if (! bridge -> ACC_STATIC())
+    {
+        PutOp(OP_ALOAD_0);
+    }
+
+    // Load all parameters
+    u2 local_index = bridge -> ACC_STATIC() ? 0 : 1;
+    for (unsigned i = 0; i < bridge -> NumFormalParameters(); i++)
+    {
+        VariableSymbol* param = bridge -> FormalParameter(i);
+        TypeSymbol* param_type = param -> Type();
+
+        if (control.IsSimpleIntegerValueType(param_type) ||
+            param_type == control.boolean_type)
+        {
+            LoadLocal(local_index, param_type);
+            local_index++;
+        }
+        else if (param_type == control.long_type)
+        {
+            PutOp(OP_LLOAD);
+            PutU1(local_index);
+            local_index += 2;
+        }
+        else if (param_type == control.float_type)
+        {
+            PutOp(OP_FLOAD);
+            PutU1(local_index);
+            local_index++;
+        }
+        else if (param_type == control.double_type)
+        {
+            PutOp(OP_DLOAD);
+            PutU1(local_index);
+            local_index += 2;
+        }
+        else // reference type
+        {
+            LoadLocal(local_index, param_type);
+            local_index++;
+        }
+    }
+
+    // Invoke the actual method
+    if (bridge -> ACC_STATIC())
+    {
+        PutOp(OP_INVOKESTATIC);
+        PutU2(RegisterMethodref(target -> containing_type, target));
+    }
+    else if (target -> containing_type -> ACC_INTERFACE())
+    {
+        PutOp(OP_INVOKEINTERFACE);
+        PutU2(RegisterMethodref(target -> containing_type, target));
+        PutU1(target -> NumFormalParameters() + 1); // +1 for 'this'
+        PutU1(0);
+    }
+    else
+    {
+        PutOp(OP_INVOKEVIRTUAL);
+        PutU2(RegisterMethodref(target -> containing_type, target));
+    }
+
+    // Return the result
+    TypeSymbol* return_type = bridge -> Type();
+    if (return_type == control.void_type)
+    {
+        PutOp(OP_RETURN);
+    }
+    else if (control.IsSimpleIntegerValueType(return_type) ||
+             return_type == control.boolean_type)
+    {
+        PutOp(OP_IRETURN);
+    }
+    else if (return_type == control.long_type)
+    {
+        PutOp(OP_LRETURN);
+    }
+    else if (return_type == control.float_type)
+    {
+        PutOp(OP_FRETURN);
+    }
+    else if (return_type == control.double_type)
+    {
+        PutOp(OP_DRETURN);
+    }
+    else // reference type
+    {
+        // No explicit cast needed - the JVM handles covariant returns
+        PutOp(OP_ARETURN);
+    }
+}
+
+
+//
+// Generate enum values() method:
+// public static EnumType[] values() {
+//     EnumType[] arr = new EnumType[N];
+//     arr[0] = CONSTANT0;
+//     arr[1] = CONSTANT1;
+//     ...
+//     return arr;
+// }
+//
+void ByteCode::GenerateEnumValuesMethod()
+{
+    line_number_table_attribute -> AddLineNumber(0, 0);
+
+    // Find enum declaration to get enum constants
+    AstClassBody* class_body = unit_type -> declaration;
+    if (!class_body || !class_body -> owner)
+    {
+        PutOp(OP_ACONST_NULL);  // Auto-tracked: +1
+        PutOp(OP_ARETURN);       // Auto-tracked: -1
+        return;
+    }
+
+    AstEnumDeclaration* enum_decl = class_body -> owner -> EnumDeclarationCast();
+    if (!enum_decl)
+    {
+        PutOp(OP_ACONST_NULL);  // Auto-tracked: +1
+        PutOp(OP_ARETURN);       // Auto-tracked: -1
+        return;
+    }
+
+    unsigned num_constants = enum_decl -> NumEnumConstants();
+
+    // Create array: new EnumType[N]
+    LoadImmediateInteger(num_constants);  // Auto-tracked: +1
+    PutOp(OP_ANEWARRAY);  // Auto-tracked: 0 (pops 1, pushes 1)
+    PutU2(RegisterClass(unit_type));
+
+    // Populate array with enum constants
+    for (unsigned i = 0; i < num_constants; i++)
+    {
+        AstEnumConstant* enum_constant = enum_decl -> EnumConstant(i);
+        VariableSymbol* field = enum_constant -> field_symbol;
+
+        if (field)
+        {
+            PutOp(OP_DUP);  // Auto-tracked: +1
+            LoadImmediateInteger(i);  // Auto-tracked: +1
+            PutOp(OP_GETSTATIC);  // Auto-tracked: +1
+            PutU2(RegisterFieldref(field));
+            PutOp(OP_AASTORE);  // Auto-tracked: -3
+        }
+    }
+
+    // Stack now has just the array
+    PutOp(OP_ARETURN);  // Auto-tracked: -1
+}
+
+
+//
+// Generate enum valueOf(String) method:
+// public static EnumType valueOf(String name) {
+//     return (EnumType) Enum.valueOf(EnumType.class, name);
+// }
+//
+void ByteCode::GenerateEnumValueOfMethod()
+{
+    line_number_table_attribute -> AddLineNumber(0, 0);
+
+    // ldc EnumType.class (load class literal)
+    LoadConstantAtIndex(RegisterClass(unit_type));  // Auto-tracked: +1
+
+    // aload_0 (load String parameter)
+    PutOp(OP_ALOAD_0);  // Auto-tracked: +1
+
+    // invokestatic Enum.valueOf(Class, String)
+    TypeSymbol* enum_class = control.Enum();
+    NameSymbol* valueOf_name = control.FindOrInsertName(L"valueOf", 7);
+
+    // Find valueOf method in Enum class
+    MethodSymbol* enum_valueOf = NULL;
+    for (unsigned i = 0; i < enum_class -> NumMethodSymbols(); i++)
+    {
+        MethodSymbol* method = enum_class -> MethodSym(i);
+        if (method -> Identity() == valueOf_name &&
+            method -> NumFormalParameters() == 2 &&
+            method -> ACC_STATIC())
+        {
+            enum_valueOf = method;
+            break;
+        }
+    }
+
+    if (enum_valueOf)
+    {
+        // INVOKESTATIC doesn't auto-track properly for static methods with returns
+        ChangeStack(-2); // Pop 2 arguments (Class, String)
+        PutOp(OP_INVOKESTATIC);
+        PutU2(RegisterMethodref(enum_class, enum_valueOf));
+        ChangeStack(1); // Push return value (Enum)
+    }
+    else
+    {
+        // If valueOf not found, just return null
+        PutOp(OP_POP);  // Auto-tracked: -1
+        PutOp(OP_POP);  // Auto-tracked: -1
+        PutOp(OP_ACONST_NULL);  // Auto-tracked: +1
+    }
+
+    // checkcast to EnumType
+    PutOp(OP_CHECKCAST);  // Auto-tracked: 0 (pops 1, pushes 1)
+    PutU2(RegisterClass(unit_type));
+
+    // areturn
+    PutOp(OP_ARETURN);  // Auto-tracked: -1
+}
+
+
+//
+// Emit boxing conversion: primitive → wrapper
+// Call: WrapperClass.valueOf(primitive)
+// Stack: primitive → wrapper
+//
+void ByteCode::EmitBoxingConversion(TypeSymbol* source_type, TypeSymbol* target_type)
+{
+    // Verify this is actually a boxing conversion
+    if (!source_type || !target_type || !source_type -> Primitive())
+        return;
+
+    // Find the wrapper type and valueOf method
+    TypeSymbol* wrapper_type = semantic.GetWrapperType(source_type);
+    if (!wrapper_type || wrapper_type != target_type)
+        return;
+
+    MethodSymbol* valueOf_method = semantic.GetBoxingMethod(source_type);
+    if (!valueOf_method)
+        return;
+
+    // Call WrapperClass.valueOf(primitive)
+    // Primitive value is already on stack
+    // INVOKESTATIC doesn't auto-track stack, so we manually manage it
+    int arg_words = GetTypeWords(source_type);
+    ChangeStack(-arg_words); // Pop the primitive argument
+    PutOp(OP_INVOKESTATIC);
+    PutU2(RegisterMethodref(wrapper_type, valueOf_method));
+    ChangeStack(1); // Push the wrapper object reference (always 1 word)
+}
+
+
+//
+// Emit unboxing conversion: wrapper → primitive
+// Call: wrapper.primitiveValue()
+// Stack: wrapper → primitive
+//
+void ByteCode::EmitUnboxingConversion(TypeSymbol* source_type, TypeSymbol* target_type)
+{
+    // Verify this is actually an unboxing conversion
+    if (!source_type || !target_type || !target_type -> Primitive())
+        return;
+
+    // Find the primitive type and unboxing method
+    TypeSymbol* primitive_type = semantic.GetPrimitiveType(source_type);
+    if (!primitive_type || primitive_type != target_type)
+        return;
+
+    MethodSymbol* unbox_method = semantic.GetUnboxingMethod(source_type);
+    if (!unbox_method)
+        return;
+
+    // Call wrapper.primitiveValue()
+    // Wrapper object is already on stack
+    // INVOKEVIRTUAL automatically pops 'this' (-1), so we only adjust for return value
+    PutOp(OP_INVOKEVIRTUAL);
+    PutU2(RegisterMethodref(source_type, unbox_method));
+    int result_words = GetTypeWords(target_type);
+    ChangeStack(result_words); // Push the primitive result
 }
 
 
@@ -4712,6 +5101,22 @@ void ByteCode::EmitCast(TypeSymbol* dest_type, TypeSymbol* source_type)
         return; // done if nothing to do
     }
 
+    // Java 5: Handle boxing conversion (primitive → wrapper)
+    if (control.option.source >= JikesOption::SDK1_5 &&
+        semantic.IsBoxingConversion(source_type, dest_type))
+    {
+        EmitBoxingConversion(source_type, dest_type);
+        return;
+    }
+
+    // Java 5: Handle unboxing conversion (wrapper → primitive)
+    if (control.option.source >= JikesOption::SDK1_5 &&
+        semantic.IsUnboxingConversion(source_type, dest_type))
+    {
+        EmitUnboxingConversion(source_type, dest_type);
+        return;
+    }
+
     if (control.IsSimpleIntegerValueType(source_type))
     {
         if (dest_type == control.int_type ||
@@ -5110,8 +5515,46 @@ int ByteCode::EmitMethodInvocation(AstMethodInvocation* expression,
     }
 
     int stack_words = 0; // words on stack needed for arguments
-    for (unsigned i = 0; i < method_call -> arguments -> NumArguments(); i++)
-        stack_words += EmitExpression(method_call -> arguments -> Argument(i));
+    unsigned num_args = method_call -> arguments -> NumArguments();
+    unsigned num_formals = msym -> NumFormalParameters();
+
+    if (msym -> ACC_VARARGS())
+    {
+        // Varargs method - emit fixed args, then create array for varargs
+        unsigned num_fixed = num_formals > 0 ? num_formals - 1 : 0;
+
+        // Emit fixed arguments
+        for (unsigned i = 0; i < num_fixed && i < num_args; i++)
+            stack_words += EmitExpression(method_call -> arguments -> Argument(i));
+
+        // Emit or create the varargs array
+        if (num_args >= num_formals)
+        {
+            // Array was already created by MethodInvocationConversion
+            stack_words += EmitExpression(method_call -> arguments -> Argument(num_fixed));
+        }
+        else
+        {
+            // Create empty array for missing varargs
+            TypeSymbol* varargs_type = msym -> FormalParameter(num_formals - 1) -> Type();
+            assert(varargs_type -> IsArray());
+            TypeSymbol* component_type = varargs_type -> ArraySubtype();
+            assert(component_type && "component_type is null for varargs array");
+
+            // Generate: anewarray <component_type> with count 0
+            PutOp(OP_ICONST_0);
+            PutOp(OP_ANEWARRAY);
+            PutU2(RegisterClass(component_type));
+            ChangeStack(0); // iconst_0 (+1), anewarray uses it and produces array (+0 net)
+            stack_words++;
+        }
+    }
+    else
+    {
+        // Non-varargs method - emit all arguments
+        for (unsigned i = 0; i < num_args; i++)
+            stack_words += EmitExpression(method_call -> arguments -> Argument(i));
+    }
 
     TypeSymbol* type = MethodTypeResolution(method_call -> base_opt, msym);
     PutOp(msym -> ACC_STATIC() ? OP_INVOKESTATIC
@@ -6837,6 +7280,18 @@ void ByteCode::FinishCode()
     {
         MethodSymbol* enclosing = (MethodSymbol*) unit_type -> owner;
         AddAttribute(CreateEnclosingMethodAttribute(enclosing));
+    }
+
+    // Add Signature attribute for generic classes
+    if (unit_type -> IsGeneric())
+    {
+        unit_type -> SetGenericSignature(control);
+        if (unit_type -> GenericSignature())
+        {
+            AddAttribute(new SignatureAttribute(
+                RegisterUtf8(control.Signature_literal),
+                RegisterUtf8(unit_type -> GenericSignature())));
+        }
     }
     //
     // In case they weren't referenced elsewhere, make sure all nested types

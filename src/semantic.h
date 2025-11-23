@@ -455,7 +455,8 @@ public:
           directory_symbol(file_symbol_ -> directory_symbol),
           return_code(0),
           error(NULL),
-          this_package(file_symbol_ -> package)
+          this_package(file_symbol_ -> package),
+          processing_type(NULL)
     {
 #ifdef JIKES_DEBUG
         int i;
@@ -734,7 +735,13 @@ public:
 #endif // JIKES_DEBUG
     }
 
-    ~Semantic() { delete error; }
+    ~Semantic()
+    {
+        delete error;
+        // Clean up static import info
+        for (unsigned i = 0; i < single_static_imports.Length(); i++)
+            delete single_static_imports[i];
+    }
 
     // Report a multi-token semantic warning or error.
     void ReportSemError(SemanticError::SemanticErrorKind kind,
@@ -807,6 +814,14 @@ public:
     bool IsConstantTrue(AstExpression* expr);
     bool IsConstantFalse(AstExpression* expr);
 
+    // Java 5: Boxing/Unboxing utilities - implemented in decl.cpp
+    TypeSymbol* GetWrapperType(TypeSymbol*);
+    TypeSymbol* GetPrimitiveType(TypeSymbol*);
+    bool IsBoxingConversion(TypeSymbol*, TypeSymbol*);
+    bool IsUnboxingConversion(TypeSymbol*, TypeSymbol*);
+    MethodSymbol* GetBoxingMethod(TypeSymbol*);
+    MethodSymbol* GetUnboxingMethod(TypeSymbol*);
+
 private:
     enum
     {
@@ -828,11 +843,15 @@ private:
     TypeSymbol* ProcessTypeHeaders(AstClassBody*, TypeSymbol* = NULL);
     void ProcessSuperinterface(TypeSymbol*, AstTypeName*);
     void ProcessTypeParameters(TypeSymbol*, AstTypeParameters*);
+    void ProcessMethodTypeParameters(MethodSymbol*, AstTypeParameters*);
+    ParameterizedType* ProcessTypeArguments(TypeSymbol*, AstTypeArguments*);
+    void GenerateBridgeMethods(TypeSymbol*);
     void ProcessConstructorMembers(AstClassBody*);
     void ProcessMethodMembers(AstClassBody*);
     void ProcessClassBodyForEffectiveJavaChecks(AstClassBody*);
     void CheckForSerializationMistakes(AstClassBody*);
     void ProcessFieldMembers(AstClassBody*);
+    void ProcessEnumConstantMembers(AstClassBody*);
     void ProcessMembers(AstClassBody*);
     void CompleteSymbolTable(AstClassBody*);
 
@@ -846,10 +865,21 @@ private:
     Tuple<Symbol*> import_on_demand_packages;
     Tuple<TypeSymbol*> single_type_imports;
 
+    // Java 5: Static imports - store import info, resolve lazily during lookup
+    struct StaticImportInfo {
+        TypeSymbol* type;
+        NameSymbol* member_name;
+    };
+    Tuple<StaticImportInfo*> single_static_imports;
+    Tuple<TypeSymbol*> static_on_demand_imports;  // Types for wildcard static imports
+
     //
     // Where am I?
     //
     PackageSymbol* this_package;
+
+    // Track the type being processed during header phase (before state_stack is set up)
+    TypeSymbol* processing_type;
 
     // Look at state associated with the current type
     bool InDeprecatedContext()
@@ -858,18 +888,26 @@ private:
             (ThisMethod() && ThisMethod() -> IsDeprecated()) ||
             (ThisVariable() && ThisVariable() -> IsDeprecated());
     }
-    TypeSymbol* ThisType() { return state_stack.Top() -> Type(); }
-    MethodSymbol*& ThisMethod() { return state_stack.Top() -> this_method; }
+    TypeSymbol* ThisType() {
+        return state_stack.Size() ? state_stack.Top() -> Type() : processing_type;
+    }
+    MethodSymbol*& ThisMethod() {
+        static MethodSymbol* null_method = NULL;
+        return state_stack.Size() ? state_stack.Top() -> this_method : null_method;
+    }
     VariableSymbol*& ThisVariable()
     {
-        return state_stack.Top() -> this_variable;
+        static VariableSymbol* null_variable = NULL;
+        return state_stack.Size() ? state_stack.Top() -> this_variable : null_variable;
     }
     AstStatement*& ExplicitConstructorInvocation()
     {
-        return state_stack.Top() -> explicit_constructor;
+        static AstStatement* null_statement = NULL;
+        return state_stack.Size() ? state_stack.Top() -> explicit_constructor : null_statement;
     }
     SymbolTableStack& LocalSymbolTable()
     {
+        assert(state_stack.Size()); // This should never be called during header processing
         return state_stack.Top() -> symbol_table;
     }
     SemanticStack<SymbolSet*>& TryExceptionTableStack()
@@ -957,6 +995,10 @@ private:
     TypeSymbol* FindSimpleNameType(PackageSymbol*, TokenIndex);
     void ProcessSingleTypeImportDeclaration(AstImportDeclaration*);
 
+    // Java 5: Static import processing
+    void ProcessSingleStaticImportDeclaration(AstImportDeclaration*);
+    void ProcessStaticImportOnDemandDeclaration(AstImportDeclaration*);
+
     // Implemented in modifier.cpp - process declaration modifiers
     AccessFlags ProcessModifiers(AstModifiers*, const wchar_t*, u2, u2 = 0);
     AccessFlags ProcessPackageModifiers(AstPackageDeclaration*);
@@ -975,6 +1017,7 @@ private:
 
     // Implemented in decl.cpp - process declarations
     void AddDefaultConstructor(TypeSymbol*);
+    void AddEnumSyntheticMethods(TypeSymbol*);
     void ProcessConstructorDeclaration(AstConstructorDeclaration*);
     void ProcessMethodDeclaration(AstMethodDeclaration*);
     void ProcessFieldDeclaration(AstFieldDeclaration*);
@@ -1139,6 +1182,7 @@ private:
     inline bool MoreSpecific(MethodSymbol*, Tuple<MethodShadowSymbol*>&);
     inline bool NoMethodMoreSpecific(Tuple<MethodShadowSymbol*>&,
                                      MethodSymbol*);
+    inline bool MethodApplicableByArity(MethodSymbol*, unsigned);
     void FindMethodInEnvironment(Tuple<MethodShadowSymbol*>&,
                                  SemanticEnvironment*&,
                                  SemanticEnvironment*, AstMethodInvocation*);

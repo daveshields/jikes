@@ -84,7 +84,11 @@ DefiniteAssignmentSet* Semantic::DefiniteBooleanExpression(AstExpression* expr,
     else if (expr -> symbol != control.no_type)
         definite = (this ->* DefiniteExpr[expr -> kind])(expr, def_pair);
 
-    assert(! definite || expr -> Type() == control.boolean_type);
+    // Java 5: Allow Boolean wrapper type (unboxing)
+    assert(! definite ||
+           expr -> Type() == control.boolean_type ||
+           (control.option.source >= JikesOption::SDK1_5 &&
+            expr -> Type() == control.Boolean()));
     return definite;
 }
 
@@ -1736,7 +1740,9 @@ void Semantic::DefiniteSetup()
     for (int j = 0; j < size; j++)
     {
         VariableSymbol* final_var = (*FinalFields())[j];
-        if (! final_var -> declarator -> variable_initializer_opt)
+        // Enum constants don't have declarators, but they're initialized in static initializer
+        if (! final_var -> declarator ||
+            ! final_var -> declarator -> variable_initializer_opt)
             BlankFinals() -> AddElement(j);
     }
 }

@@ -1,3 +1,5 @@
+.direnv/
+
 # Compiled Object files
 *.slo
 *.lo
@@ -10,3 +12,86 @@
 *.lai
 *.la
 *.a
+
+# Build artifacts
+/build/
+/cmake-build-*/
+/CMakeFiles/
+/CMakeCache.txt
+/cmake_install.cmake
+/compile_commands.json
+/Testing/
+.deps/
+.libs/
+*.ninja
+*.ninja_deps
+*.ninja_log
+src/jikes
+jikes
+
+# Compiled Java classes
+*.class
+
+# Legacy autotools outputs
+/autom4te.cache/
+/config.log
+/config.status
+.dirstamp
+
+# Editor and IDE files
+*~
+*.swp
+*.swo
+.vscode/
+.idea/
+*.iml
+.DS_Store
+Thumbs.db
+*.kate-swp
+
+# Test output
+test-generics/*.class
+test-generics/runtime-classes/
+
+# Documentation builds
+*.pdf
+*.aux
+*.log
+*.toc
+
+# Backup files
+*.bak
+*.orig
+
+# Compiled binaries
+*.exe
+*.out
+
+# Core dumps
+core
+core.*
+
+# Debugging
+*.dSYM/
+*.su
+*.idb
+*.pdb
+
+# OS-specific
+.directory
+*.dylib
+*.dll
+
+# Package files
+*.tar.gz
+*.tgz
+*.zip
+*.jar
+
+# Nix
+result
+result-*
+
+# Local environment
+.env
+.envrc.local

@@ -887,8 +887,15 @@ class ByteCode : public ClassFile, public StringConstant, public Operators
     void ResolveAccess(AstExpression*);
     int GenerateClassAccess(AstClassLiteral*, bool);
     void GenerateClassAccessMethod();
+    void GenerateBridgeMethod(MethodSymbol*);
+    void GenerateEnumValuesMethod();
+    void GenerateEnumValueOfMethod();
     void GenerateAssertVariableInitializer(TypeSymbol*, VariableSymbol*);
     void EmitCheckForNull(AstExpression* expr, bool = true);
+
+    // Java 5 Autoboxing/Unboxing support
+    void EmitBoxingConversion(TypeSymbol*, TypeSymbol*);
+    void EmitUnboxingConversion(TypeSymbol*, TypeSymbol*);
 
     //
     // Methods to process statements

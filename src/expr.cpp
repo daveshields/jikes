@@ -8,6 +8,8 @@
 #include "spell.h"
 #include "option.h"
 #include "stream.h"
+#include "typeparam.h"
+#include "paramtype.h"
 
 #ifdef HAVE_JIKES_NAMESPACE
 namespace Jikes { // Open namespace Jikes block
@@ -233,6 +235,29 @@ inline bool Semantic::NoMethodMoreSpecific(Tuple<MethodShadowSymbol*>& maximally
             return false;
     }
     return true;
+}
+
+
+//
+// Returns true if a method is applicable by arity (parameter count) for the
+// given number of arguments. For varargs methods, the argument count must be
+// at least (num_formals - 1), otherwise it must be exactly num_formals.
+//
+inline bool Semantic::MethodApplicableByArity(MethodSymbol* method,
+                                               unsigned num_arguments)
+{
+    unsigned num_formals = method -> NumFormalParameters();
+    if (method -> ACC_VARARGS())
+    {
+        // Varargs: need at least (num_formals - 1) arguments
+        // e.g., method(String... args) has 1 formal, accepts 0+ arguments
+        return (num_formals == 0) || (num_arguments >= num_formals - 1);
+    }
+    else
+    {
+        // Non-varargs: need exact match
+        return num_arguments == num_formals;
+    }
 }
 
 
@@ -963,13 +988,18 @@ MethodShadowSymbol* Semantic::FindMethodInType(TypeSymbol* type,
         // abstract methods inherited from interfaces; and we can skip the
         // member access check because we can always invoke the public version.
         //
-        if ((method_call -> arguments -> NumArguments() ==
-             method -> NumFormalParameters()) &&
+        unsigned num_args = method_call -> arguments -> NumArguments();
+        if (MethodApplicableByArity(method, num_args) &&
             (MemberAccessCheck(type, method, base) ||
              method_shadow -> NumConflicts() > 0))
         {
             unsigned i;
-            for (i = 0; i < method_call -> arguments -> NumArguments(); i++)
+            unsigned num_formals = method -> NumFormalParameters();
+            bool is_varargs = method -> ACC_VARARGS();
+
+            // Check fixed parameters
+            unsigned num_fixed = is_varargs ? num_formals - 1 : num_formals;
+            for (i = 0; i < num_fixed && i < num_args; i++)
             {
                 AstExpression* expr = method_call -> arguments -> Argument(i);
                 if (! CanMethodInvocationConvert(method -> FormalParameter(i) -> Type(),
@@ -978,7 +1008,25 @@ MethodShadowSymbol* Semantic::FindMethodInType(TypeSymbol* type,
                     break;
                 }
             }
-            if (i == method_call -> arguments -> NumArguments())
+
+            // Check varargs parameters against component type
+            if (i == num_fixed && is_varargs && num_formals > 0)
+            {
+                TypeSymbol* varargs_type = method -> FormalParameter(num_formals - 1) -> Type();
+                TypeSymbol* component_type = varargs_type -> IsArray() ?
+                    varargs_type -> ArraySubtype() : varargs_type;
+
+                for ( ; i < num_args; i++)
+                {
+                    AstExpression* expr = method_call -> arguments -> Argument(i);
+                    if (! CanMethodInvocationConvert(component_type, expr -> Type()))
+                    {
+                        break;
+                    }
+                }
+            }
+
+            if (i == num_args)
             {
                 if (MoreSpecific(method, method_set))
                 {
@@ -1011,10 +1059,18 @@ MethodShadowSymbol* Semantic::FindMethodInType(TypeSymbol* type,
     MethodSymbol* method = method_set[0] -> method_symbol;
     if (method -> ACC_SYNTHETIC())
     {
-        ReportSemError(SemanticError::SYNTHETIC_METHOD_INVOCATION,
-                       method_call, method -> Header(),
-                       method -> containing_type -> ContainingPackageName(),
-                       method -> containing_type -> ExternalName());
+        // Allow enum synthetic methods (values, valueOf) to be called
+        bool is_enum_synthetic = method -> containing_type -> IsEnum() &&
+            (wcscmp(method -> Name(), L"values") == 0 ||
+             wcscmp(method -> Name(), L"valueOf") == 0);
+
+        if (!is_enum_synthetic)
+        {
+            ReportSemError(SemanticError::SYNTHETIC_METHOD_INVOCATION,
+                           method_call, method -> Header(),
+                           method -> containing_type -> ContainingPackageName(),
+                           method -> containing_type -> ExternalName());
+        }
     }
 
     //
@@ -1078,11 +1134,16 @@ void Semantic::FindMethodInEnvironment(Tuple<MethodShadowSymbol*>& methods_found
                 // Since type -> IsOwner(this_type()), i.e., type encloses
                 // this_type(), method is accessible, even if it is private.
                 //
-                if (method_call -> arguments -> NumArguments() ==
-                    method -> NumFormalParameters())
+                unsigned num_args = method_call -> arguments -> NumArguments();
+                if (MethodApplicableByArity(method, num_args))
                 {
                     unsigned i;
-                    for (i = 0; i < method_call -> arguments -> NumArguments(); i++)
+                    unsigned num_formals = method -> NumFormalParameters();
+                    bool is_varargs = method -> ACC_VARARGS();
+
+                    // Check fixed parameters
+                    unsigned num_fixed = is_varargs ? num_formals - 1 : num_formals;
+                    for (i = 0; i < num_fixed && i < num_args; i++)
                     {
                         AstExpression* expr = method_call -> arguments -> Argument(i);
                         if (! CanMethodInvocationConvert(method -> FormalParameter(i) -> Type(),
@@ -1091,7 +1152,25 @@ void Semantic::FindMethodInEnvironment(Tuple<MethodShadowSymbol*>& methods_found
                             break;
                         }
                     }
-                    if (i == method_call -> arguments -> NumArguments())
+
+                    // Check varargs parameters against component type
+                    if (i == num_fixed && is_varargs && num_formals > 0)
+                    {
+                        TypeSymbol* varargs_type = method -> FormalParameter(num_formals - 1) -> Type();
+                        TypeSymbol* component_type = varargs_type -> IsArray() ?
+                            varargs_type -> ArraySubtype() : varargs_type;
+
+                        for ( ; i < num_args; i++)
+                        {
+                            AstExpression* expr = method_call -> arguments -> Argument(i);
+                            if (! CanMethodInvocationConvert(component_type, expr -> Type()))
+                            {
+                                break;
+                            }
+                        }
+                    }
+
+                    if (i == num_args)
                     {
                         if (MoreSpecific(method, methods_found))
                         {
@@ -1110,6 +1189,117 @@ void Semantic::FindMethodInEnvironment(Tuple<MethodShadowSymbol*>& methods_found
             where_found = (methods_found.Length() > 0 ? env
                            : (SemanticEnvironment*) NULL);
             break;
+        }
+    }
+
+    // Java 5: If not found in environment, check single static imports
+    if (methods_found.Length() == 0 &&
+        control.option.source >= JikesOption::SDK1_5)
+    {
+        for (unsigned i = 0; i < single_static_imports.Length(); i++)
+        {
+            StaticImportInfo* info = single_static_imports[i];
+            if (!info || !info -> type || !info -> member_name)
+                continue;
+
+            if (info -> member_name != name_symbol)
+                continue;
+
+            // Lazy resolution: look up the method in the type now
+            TypeSymbol* import_type = info -> type;
+
+            // Skip if type is bad or not ready
+            if (import_type -> Bad() || import_type -> SourcePending())
+                continue;
+
+            // Make sure the type has been processed enough to have members
+            if (!import_type -> MethodMembersProcessed())
+                continue;
+
+            // Compute method closure if needed
+            if (!import_type -> expanded_method_table)
+                ComputeMethodsClosure(import_type, id_token);
+
+            // Double-check the table exists
+            if (!import_type -> expanded_method_table)
+                continue;
+
+            MethodShadowSymbol* method_shadow =
+                import_type -> expanded_method_table -> FindMethodShadowSymbol(name_symbol);
+            if (!method_shadow)
+                continue;
+
+            // Check each method in the shadow (handle overloading)
+            for (MethodShadowSymbol* shadow = method_shadow; shadow; shadow = shadow -> next_method)
+            {
+                MethodSymbol* method = shadow -> method_symbol;
+                if (!method || !method -> ACC_STATIC())
+                    continue;
+
+                // Process method signature if needed
+                if (!method -> IsTyped())
+                    method -> ProcessMethodSignature(this, id_token);
+
+                // Check if method is applicable to the arguments
+                unsigned num_args = method_call -> arguments -> NumArguments();
+                if (!MethodApplicableByArity(method, num_args))
+                    continue;
+
+                methods_found.Next() = shadow;
+                // where_found remains NULL for static imports
+                break; // Found one matching method from this import
+            }
+        }
+
+        // If not found in single imports, check static-on-demand imports
+        if (methods_found.Length() == 0)
+        {
+            for (unsigned i = 0; i < static_on_demand_imports.Length(); i++)
+            {
+                TypeSymbol* import_type = static_on_demand_imports[i];
+
+                // Skip if type is bad or not ready
+                if (!import_type || import_type -> Bad() || import_type -> SourcePending())
+                    continue;
+
+                // Make sure the type has been processed enough to have members
+                if (!import_type -> MethodMembersProcessed())
+                    continue;
+
+                // Compute method closure if needed
+                if (!import_type -> expanded_method_table)
+                    ComputeMethodsClosure(import_type, id_token);
+
+                // Double-check the table exists
+                if (!import_type -> expanded_method_table)
+                    continue;
+
+                MethodShadowSymbol* method_shadow =
+                    import_type -> expanded_method_table -> FindMethodShadowSymbol(name_symbol);
+                if (!method_shadow)
+                    continue;
+
+                // Check each method in the shadow (handle overloading)
+                for (MethodShadowSymbol* shadow = method_shadow; shadow; shadow = shadow -> next_method)
+                {
+                    MethodSymbol* method = shadow -> method_symbol;
+                    if (!method || !method -> ACC_STATIC())
+                        continue;
+
+                    // Process method signature if needed
+                    if (!method -> IsTyped())
+                        method -> ProcessMethodSignature(this, id_token);
+
+                    // Check if method is applicable to the arguments
+                    unsigned num_args = method_call -> arguments -> NumArguments();
+                    if (!MethodApplicableByArity(method, num_args))
+                        continue;
+
+                    methods_found.Next() = shadow;
+                    // where_found remains NULL for static imports
+                    break; // Found one matching method from this import
+                }
+            }
         }
     }
 }
@@ -1139,17 +1329,26 @@ MethodShadowSymbol* Semantic::FindMethodInEnvironment(SemanticEnvironment*& wher
                        methods_found[i] -> method_symbol -> containing_type -> ExternalName());
     }
 
-    if (method_symbol -> containing_type != where_found -> Type())
+    // Java 5: where_found can be NULL for static imports
+    if (where_found && method_symbol -> containing_type != where_found -> Type())
     {
         //
         // The method was inherited.
         //
         if (method_symbol -> ACC_SYNTHETIC())
         {
-            ReportSemError(SemanticError::SYNTHETIC_METHOD_INVOCATION,
-                           method_call, method_symbol -> Header(),
-                           method_symbol -> containing_type -> ContainingPackageName(),
-                           method_symbol -> containing_type -> ExternalName());
+            // Allow enum synthetic methods (values, valueOf) to be called
+            bool is_enum_synthetic = method_symbol -> containing_type -> IsEnum() &&
+                (wcscmp(method_symbol -> Name(), L"values") == 0 ||
+                 wcscmp(method_symbol -> Name(), L"valueOf") == 0);
+
+            if (!is_enum_synthetic)
+            {
+                ReportSemError(SemanticError::SYNTHETIC_METHOD_INVOCATION,
+                               method_call, method_symbol -> Header(),
+                               method_symbol -> containing_type -> ContainingPackageName(),
+                               method_symbol -> containing_type -> ExternalName());
+            }
         }
         else if (control.option.pedantic)
         {
@@ -1467,6 +1666,15 @@ void Semantic::FindVariableInEnvironment(Tuple<VariableSymbol*>& variables_found
             where_found = env;
             break;
         }
+    }
+
+    // Java 5: If not found in environment, check single static imports
+    // TODO: Implement lazy lookup using StaticImportInfo
+    // For now, disabled while testing
+    if (false && variables_found.Length() == 0 &&
+        control.option.source >= JikesOption::SDK1_5)
+    {
+        // Will implement lazy lookup here
     }
 }
 
@@ -2431,6 +2639,152 @@ void Semantic::ProcessAmbiguousName(AstName* name)
             }
         }
         //
+        // Java 5: Check for static imports before type lookup
+        //
+        else if (control.option.source >= JikesOption::SDK1_5)
+        {
+            NameSymbol* name_symbol = lex_stream -> NameSymbol(name -> identifier_token);
+            Symbol* static_member = NULL;
+
+            // First check single static imports (lazy lookup)
+            for (unsigned i = 0; i < single_static_imports.Length(); i++)
+            {
+                StaticImportInfo* info = single_static_imports[i];
+                if (!info || !info -> type || !info -> member_name)
+                    continue;
+
+                if (info -> member_name != name_symbol)
+                    continue;
+
+                // Lazy resolution: look up the member in the type now
+                TypeSymbol* import_type = info -> type;
+
+                // Skip if type is bad or not ready
+                if (import_type -> Bad())
+                    continue;
+
+                // For types that are still being processed, skip them for now
+                // They will be resolved in a later pass or we'll get a proper error
+                if (import_type -> SourcePending())
+                    continue;
+
+                // Make sure the type has been processed enough to have members
+                if (!import_type -> FieldMembersProcessed())
+                    continue;
+
+                // Compute field closure if needed
+                if (!import_type -> expanded_field_table)
+                {
+                    ComputeFieldsClosure(import_type, name -> identifier_token);
+                }
+
+                // Double-check the table exists after computation
+                if (!import_type -> expanded_field_table)
+                    continue;
+
+                VariableShadowSymbol* var_shadow =
+                    import_type -> expanded_field_table -> FindVariableShadowSymbol(name_symbol);
+                if (var_shadow && var_shadow -> variable_symbol)
+                {
+                    VariableSymbol* var = var_shadow -> variable_symbol;
+                    if (var -> ACC_STATIC())
+                    {
+                        if (!var -> IsTyped())
+                            var -> ProcessVariableSignature(this, name -> identifier_token);
+                        static_member = var;
+                        break;
+                    }
+                }
+            }
+
+            // If not found in single imports, check static-on-demand imports
+            if (!static_member)
+            {
+                for (unsigned i = 0; i < static_on_demand_imports.Length(); i++)
+                {
+                    TypeSymbol* import_type = static_on_demand_imports[i];
+
+                    // Skip if type is bad or not ready
+                    if (!import_type || import_type -> Bad() || import_type -> SourcePending())
+                        continue;
+
+                    // Make sure the type has been processed enough to have members
+                    if (!import_type -> FieldMembersProcessed())
+                        continue;
+
+                    // Compute field closure if needed
+                    if (!import_type -> expanded_field_table)
+                        ComputeFieldsClosure(import_type, name -> identifier_token);
+
+                    // Check for static fields
+                    if (import_type -> expanded_field_table)
+                    {
+                        VariableShadowSymbol* var_shadow =
+                            import_type -> expanded_field_table -> FindVariableShadowSymbol(name_symbol);
+                        if (var_shadow && var_shadow -> variable_symbol)
+                        {
+                            VariableSymbol* var = var_shadow -> variable_symbol;
+                            if (var -> ACC_STATIC())
+                            {
+                                if (static_member)
+                                {
+                                    // Ambiguous static import
+                                    ReportSemError(SemanticError::AMBIGUOUS_FIELD,
+                                                 name -> identifier_token,
+                                                 name_symbol -> Name());
+                                    name -> symbol = control.no_type;
+                                    return;
+                                }
+                                if (!var -> IsTyped())
+                                    var -> ProcessVariableSignature(this, name -> identifier_token);
+                                static_member = var;
+                            }
+                        }
+                    }
+
+                    // Check for static methods (if no field found)
+                    if (!static_member)
+                    {
+                        if (!import_type -> MethodMembersProcessed())
+                            continue;
+
+                        if (!import_type -> expanded_method_table)
+                            ComputeMethodsClosure(import_type, name -> identifier_token);
+
+                        if (import_type -> expanded_method_table)
+                        {
+                            MethodShadowSymbol* method_shadow =
+                                import_type -> expanded_method_table -> FindMethodShadowSymbol(name_symbol);
+                            if (method_shadow && method_shadow -> method_symbol)
+                            {
+                                MethodSymbol* meth = method_shadow -> method_symbol;
+                                if (meth -> ACC_STATIC())
+                                {
+                                    if (!meth -> IsTyped())
+                                        meth -> ProcessMethodSignature(this, name -> identifier_token);
+                                    static_member = meth;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (static_member)
+            {
+                name -> symbol = static_member;
+                // For variables, check if we need to compute final value
+                VariableSymbol* var = static_member -> VariableCast();
+                if (var)
+                {
+                    if (var -> ACC_FINAL() && ! var -> IsInitialized())
+                        ComputeFinalValue(var);
+                    name -> value = var -> initial_value;
+                }
+                // Fall through to continue processing
+            }
+        }
+        //
         // ...Otherwise, if a type of that name is declared in the compilation
         // unit (7.3) containing the Identifier, either by a
         // single-type-import declaration (7.5.1) or by a class or interface
@@ -2451,26 +2805,28 @@ void Semantic::ProcessAmbiguousName(AstName* name)
         // type-import-on-demand declaration of the compilation unit
         // containing the Identifier, then a compile-time error results.
         //
-        else if ((type = FindType(name -> identifier_token)))
+        if (! name -> symbol)
         {
-            name -> symbol = type;
-            if (control.option.deprecation && type -> IsDeprecated() &&
-                ! InDeprecatedContext())
+            if ((type = FindType(name -> identifier_token)))
             {
-                ReportSemError(SemanticError::DEPRECATED_TYPE,
-                               name -> identifier_token,
-                               type -> ContainingPackageName(),
-                               type -> ExternalName());
+                name -> symbol = type;
+                if (control.option.deprecation && type -> IsDeprecated() &&
+                    ! InDeprecatedContext())
+                {
+                    ReportSemError(SemanticError::DEPRECATED_TYPE,
+                                   name -> identifier_token,
+                                   type -> ContainingPackageName(),
+                                   type -> ExternalName());
+                }
             }
-        }
-        //
-        // ...Otherwise, the Ambiguous name is reclassified as a PackageName.
-        // While the JLS claims a later step determines whether or not
-        // a package of that name actually exists, it is pointless to defer
-        // the error that long, as a package cannot qualify a method or field
-        // access, and a subpackage requires the base package to exist.
-        //
-        else
+            //
+            // ...Otherwise, the Ambiguous name is reclassified as a PackageName.
+            // While the JLS claims a later step determines whether or not
+            // a package of that name actually exists, it is pointless to defer
+            // the error that long, as a package cannot qualify a method or field
+            // access, and a subpackage requires the base package to exist.
+            //
+            else
         {
             NameSymbol* name_symbol =
                 lex_stream -> NameSymbol(name -> identifier_token);
@@ -2492,6 +2848,7 @@ void Semantic::ProcessAmbiguousName(AstName* name)
                 ReportVariableNotFound(name, this_type);
                 name -> symbol = control.no_type;
             }
+        }
         }
     }
     //
@@ -2583,6 +2940,55 @@ void Semantic::ProcessAmbiguousName(AstName* name)
         {
             FindVariableMember(type, name);
             AddDependence(this_type, type, name -> IsConstant());
+
+            //
+            // Type substitution for generics: If the base has a parameterized type,
+            // and the field's type is a type parameter, substitute it with the
+            // corresponding type argument.
+            //
+            VariableSymbol* field = name -> symbol -> VariableCast();
+            if (field && field -> field_declaration)
+            {
+                // Get the base's parameterized type (if any)
+                ParameterizedType* base_param_type = NULL;
+                VariableSymbol* base_var = base -> symbol -> VariableCast();
+                if (base_var && base_var -> parameterized_type)
+                {
+                    base_param_type = base_var -> parameterized_type;
+                }
+
+                if (base_param_type)
+                {
+                    AstFieldDeclaration* field_decl = field -> field_declaration -> FieldDeclarationCast();
+                    if (field_decl && field_decl -> type)
+                    {
+                        AstTypeName* field_type_name = field_decl -> type -> TypeNameCast();
+                        if (field_type_name && field_type_name -> name && ! field_type_name -> base_opt)
+                        {
+                            // It's a simple name (not qualified), could be a type parameter
+                            // Match by name from the source code
+                            const wchar_t* field_type_text = lex_stream -> NameString(field_type_name -> name -> identifier_token);
+
+                            // Compare with class type parameter names
+                            TypeSymbol* declaring_class = (TypeSymbol*) field -> owner;
+                            for (unsigned i = 0; i < declaring_class -> NumTypeParameters(); i++)
+                            {
+                                TypeParameterSymbol* type_param = declaring_class -> TypeParameter(i);
+                                if (wcscmp(field_type_text, type_param -> Name()) == 0)
+                                {
+                                    // Match! Substitute with the corresponding type argument
+                                    if (i < base_param_type -> NumTypeArguments())
+                                    {
+                                        Type* type_arg = base_param_type -> TypeArgument(i);
+                                        name -> resolved_type = type_arg -> Erasure();
+                                    }
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 }
@@ -2628,6 +3034,59 @@ void Semantic::ProcessFieldAccess(Ast* expr)
             //
             assert(! field_access -> symbol -> VariableCast() ||
                    field_access -> symbol -> VariableCast() -> IsTyped());
+
+            //
+            // Type substitution for generics: If the receiver has a parameterized type,
+            // and the field's type is a type parameter, substitute it with the
+            // corresponding type argument.
+            //
+            // Note: This code path handles field access through explicit DOT expressions
+            // (e.g., obj.field where obj is an expression, not a simple name).
+            // Most field access goes through ProcessAmbiguousName instead.
+            //
+            VariableSymbol* field = field_access -> symbol -> VariableCast();
+            if (field && field_access -> base && field -> field_declaration)
+            {
+                // Get the receiver's parameterized type (if any)
+                ParameterizedType* receiver_param_type = NULL;
+                VariableSymbol* var = field_access -> base -> symbol -> VariableCast();
+                if (var && var -> parameterized_type)
+                {
+                    receiver_param_type = var -> parameterized_type;
+                }
+
+                if (receiver_param_type)
+                {
+                    AstFieldDeclaration* field_decl = field -> field_declaration -> FieldDeclarationCast();
+                    if (field_decl && field_decl -> type)
+                    {
+                        AstTypeName* field_type_name = field_decl -> type -> TypeNameCast();
+                        if (field_type_name && field_type_name -> name && ! field_type_name -> base_opt)
+                        {
+                            // It's a simple name (not qualified), could be a type parameter
+                            // Match by name from the source code
+                            const wchar_t* field_type_text = lex_stream -> NameString(field_type_name -> name -> identifier_token);
+
+                            // Compare with class type parameter names
+                            TypeSymbol* declaring_class = (TypeSymbol*) field -> owner;
+                            for (unsigned i = 0; i < declaring_class -> NumTypeParameters(); i++)
+                            {
+                                TypeParameterSymbol* type_param = declaring_class -> TypeParameter(i);
+                                if (wcscmp(field_type_text, type_param -> Name()) == 0)
+                                {
+                                    // Match! Substitute with the corresponding type argument
+                                    if (i < receiver_param_type -> NumTypeArguments())
+                                    {
+                                        Type* type_arg = receiver_param_type -> TypeArgument(i);
+                                        field_access -> resolved_type = type_arg -> Erasure();
+                                    }
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 }
@@ -2989,7 +3448,8 @@ void Semantic::ProcessMethodName(AstMethodInvocation* method_call)
         }
         else
         {
-            base_type = where_found -> Type();
+            // Java 5: where_found can be NULL for static imports
+            base_type = where_found ? where_found -> Type() : method_shadow -> method_symbol -> containing_type;
             MethodSymbol* method = method_shadow -> method_symbol;
             assert(method -> IsTyped());
 
@@ -3030,8 +3490,9 @@ void Semantic::ProcessMethodName(AstMethodInvocation* method_call)
             //
             // If the method is a private method belonging to an outer type,
             // give the ast simple_name access to its read_method.
+            // Java 5: where_found is NULL for static imports, no accessor needed
             //
-            if (where_found != state_stack.Top())
+            if (where_found && where_found != state_stack.Top())
                 CreateAccessToScopedMethod(method_call, where_found -> Type());
         }
     }
@@ -3169,6 +3630,56 @@ void Semantic::ProcessMethodName(AstMethodInvocation* method_call)
         SymbolSet* exception_set = TryExceptionTableStack().Top();
         if (exception_set)
             exception_set -> AddElement(control.no_type);
+    }
+
+    //
+    // Type substitution for generics: If the receiver has a parameterized type,
+    // and the method's return type is a type parameter, substitute it with the
+    // corresponding type argument.
+    //
+    MethodSymbol* method = method_call -> symbol -> MethodCast();
+    if (method && base)
+    {
+        // Get the receiver's parameterized type (if any)
+        ParameterizedType* receiver_param_type = NULL;
+        VariableSymbol* var = base -> symbol -> VariableCast();
+        if (var && var -> parameterized_type)
+        {
+            receiver_param_type = var -> parameterized_type;
+        }
+
+        if (receiver_param_type && method -> declaration)
+        {
+            TypeSymbol* declaring_class = method -> containing_type;
+            AstMethodDeclaration* method_decl = method -> declaration -> MethodDeclarationCast();
+
+            if (method_decl && method_decl -> type)
+            {
+                AstTypeName* return_type_name = method_decl -> type -> TypeNameCast();
+                if (return_type_name && return_type_name -> name && ! return_type_name -> base_opt)
+                {
+                    // It's a simple name (not qualified), could be a type parameter
+                    // Match by name from the source code
+                    const wchar_t* return_type_text = lex_stream -> NameString(return_type_name -> name -> identifier_token);
+
+                    // Compare with class type parameter names
+                    for (unsigned i = 0; i < declaring_class -> NumTypeParameters(); i++)
+                    {
+                        TypeParameterSymbol* type_param = declaring_class -> TypeParameter(i);
+                        if (wcscmp(return_type_text, type_param -> Name()) == 0)
+                        {
+                            // Match! Substitute with the corresponding type argument
+                            if (i < receiver_param_type -> NumTypeArguments())
+                            {
+                                Type* type_arg = receiver_param_type -> TypeArgument(i);
+                                method_call -> resolved_type = type_arg -> Erasure();
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -4614,13 +5125,26 @@ bool Semantic::CanMethodInvocationConvert(const TypeSymbol* target_type,
 
     if (source_type -> Primitive())
     {
-        return target_type -> Primitive() &&
-            (target_type == source_type ||
-             CanWideningPrimitiveConvert(target_type, source_type));
+        if (target_type -> Primitive())
+        {
+            return target_type == source_type ||
+                CanWideningPrimitiveConvert(target_type, source_type);
+        }
+        // Java 5: Boxing conversion (primitive → wrapper) for method invocation
+        if (control.option.source >= JikesOption::SDK1_5 &&
+            IsBoxingConversion((TypeSymbol*)source_type, (TypeSymbol*)target_type))
+            return true;
+        return false;
     }
 
     if (target_type -> Primitive())
+    {
+        // Java 5: Unboxing conversion (wrapper → primitive) for method invocation
+        if (control.option.source >= JikesOption::SDK1_5 &&
+            IsUnboxingConversion((TypeSymbol*)source_type, (TypeSymbol*)target_type))
+            return true;
         return false;
+    }
     return source_type == control.null_type ||
         source_type -> IsSubtype(target_type);
 }
@@ -4634,8 +5158,23 @@ bool Semantic::CanMethodInvocationConvert(const TypeSymbol* target_type,
 bool Semantic::CanAssignmentConvertReference(const TypeSymbol* target_type,
                                              const TypeSymbol* source_type)
 {
-    return target_type == control.no_type ||
-        CanMethodInvocationConvert(target_type, source_type);
+    if (target_type == control.no_type)
+        return true;
+
+    if (CanMethodInvocationConvert(target_type, source_type))
+        return true;
+
+    // Java 5: Boxing conversion (primitive → wrapper)
+    if (control.option.source >= JikesOption::SDK1_5 &&
+        IsBoxingConversion((TypeSymbol*)source_type, (TypeSymbol*)target_type))
+        return true;
+
+    // Java 5: Unboxing conversion (wrapper → primitive)
+    if (control.option.source >= JikesOption::SDK1_5 &&
+        IsUnboxingConversion((TypeSymbol*)source_type, (TypeSymbol*)target_type))
+        return true;
+
+    return false;
 }
 
 
@@ -4647,10 +5186,28 @@ bool Semantic::CanAssignmentConvertReference(const TypeSymbol* target_type,
 bool Semantic::CanAssignmentConvert(const TypeSymbol* target_type,
                                     AstExpression* expr)
 {
-    return target_type == control.no_type ||
-        expr -> symbol == control.no_type ||
-        CanMethodInvocationConvert(target_type, expr -> Type()) ||
-        IsIntValueRepresentableInType(expr, target_type);
+    if (target_type == control.no_type || expr -> symbol == control.no_type)
+        return true;
+
+    TypeSymbol* source_type = expr -> Type();
+
+    if (CanMethodInvocationConvert(target_type, source_type))
+        return true;
+
+    if (IsIntValueRepresentableInType(expr, target_type))
+        return true;
+
+    // Java 5: Boxing conversion (primitive → wrapper)
+    if (control.option.source >= JikesOption::SDK1_5 &&
+        IsBoxingConversion((TypeSymbol*)source_type, (TypeSymbol*)target_type))
+        return true;
+
+    // Java 5: Unboxing conversion (wrapper → primitive)
+    if (control.option.source >= JikesOption::SDK1_5 &&
+        IsUnboxingConversion((TypeSymbol*)source_type, (TypeSymbol*)target_type))
+        return true;
+
+    return false;
 }
 
 
@@ -4759,6 +5316,14 @@ LiteralValue* Semantic::CastValue(const TypeSymbol* target_type,
     }
     if (source_type == control.String())
         return NULL; // A string cast to a supertype is not constant.
+
+    // Java 5: Boxing/unboxing conversions are not constant expressions
+    if (control.option.source >= JikesOption::SDK1_5)
+    {
+        if (IsBoxingConversion((TypeSymbol*)source_type, (TypeSymbol*)target_type) ||
+            IsUnboxingConversion((TypeSymbol*)source_type, (TypeSymbol*)target_type))
+            return NULL;
+    }
 
     LiteralValue* literal_value = NULL;
     if (target_type == control.String())
@@ -5033,6 +5598,39 @@ void Semantic::ProcessCastExpression(Ast* expr)
         cast_expression -> symbol = target_type;
         cast_expression -> value = CastValue(target_type,
                                              cast_expression -> expression);
+
+        // Check for unchecked casts to generic types
+        // Unchecked casts occur when casting to a parameterized type,
+        // because type arguments cannot be verified at runtime due to erasure
+        AstTypeName* target_name = cast_expression -> type -> TypeNameCast();
+        if (target_name && target_name -> type_arguments_opt)
+        {
+            // Casting to a parameterized type - this is unchecked
+            // Example: (List<String>) obj
+            if (control.option.source >= JikesOption::SDK1_5)
+            {
+                ReportSemError(SemanticError::UNCHECKED_TYPE_CONVERSION,
+                              cast_expression,
+                              source_type -> ContainingPackageName(),
+                              source_type -> ExternalName(),
+                              target_type -> ContainingPackageName(),
+                              target_type -> ExternalName());
+            }
+        }
+        else if (target_type -> IsGeneric() && !target_name)
+        {
+            // Casting to raw generic type from non-generic source
+            // Example: (List) obj where List is generic
+            if (control.option.source >= JikesOption::SDK1_5)
+            {
+                ReportSemError(SemanticError::UNCHECKED_TYPE_CONVERSION,
+                              cast_expression,
+                              source_type -> ContainingPackageName(),
+                              source_type -> ExternalName(),
+                              target_type -> ContainingPackageName(),
+                              target_type -> ExternalName());
+            }
+        }
     }
     else
     {
@@ -5085,6 +5683,17 @@ AstExpression* Semantic::PromoteUnaryNumericExpression(AstExpression* unary_expr
     if (type == control.no_type)
         return unary_expression;
 
+    // Java 5: Unbox wrapper types to primitives before numeric promotion
+    if (control.option.source >= JikesOption::SDK1_5)
+    {
+        TypeSymbol* unboxed_type = type -> UnboxedType(control);
+        if (unboxed_type && unboxed_type != type)
+        {
+            unary_expression = ConvertToType(unary_expression, unboxed_type);
+            type = unboxed_type;
+        }
+    }
+
     if (! control.IsNumeric(type))
     {
         ReportSemError(SemanticError::TYPE_NOT_NUMERIC, unary_expression,
@@ -5133,6 +5742,24 @@ TypeSymbol* Semantic::BinaryNumericPromotion(AstExpression*& left_expr,
 {
     TypeSymbol* left_type = left_expr -> Type();
     TypeSymbol* right_type = right_expr -> Type();
+
+    // Java 5: Unbox wrapper types to primitives before numeric promotion
+    if (control.option.source >= JikesOption::SDK1_5)
+    {
+        TypeSymbol* unboxed_left = left_type -> UnboxedType(control);
+        if (unboxed_left && unboxed_left != left_type)
+        {
+            left_expr = ConvertToType(left_expr, unboxed_left);
+            left_type = unboxed_left;
+        }
+
+        TypeSymbol* unboxed_right = right_type -> UnboxedType(control);
+        if (unboxed_right && unboxed_right != right_type)
+        {
+            right_expr = ConvertToType(right_expr, unboxed_right);
+            right_type = unboxed_right;
+        }
+    }
 
     if (! control.IsNumeric(left_type) || ! control.IsNumeric(right_type))
     {
@@ -5185,8 +5812,34 @@ TypeSymbol* Semantic::BinaryNumericPromotion(AstExpression*& left_expr,
 void Semantic::MethodInvocationConversion(AstArguments* args,
                                           MethodSymbol* method)
 {
-    assert(args -> NumArguments() == method -> NumFormalParameters());
-    for (unsigned i = 0; i < args -> NumArguments(); i++)
+    bool is_varargs = method -> ACC_VARARGS();
+    unsigned num_formals = method -> NumFormalParameters();
+    unsigned num_args = args -> NumArguments();
+
+    if (! is_varargs)
+    {
+        assert(num_args == num_formals);
+        for (unsigned i = 0; i < num_args; i++)
+        {
+            AstExpression* expr = args -> Argument(i);
+            if (expr -> Type() != method -> FormalParameter(i) -> Type())
+            {
+                args -> Argument(i) =
+                    ConvertToType(expr, method -> FormalParameter(i) -> Type());
+            }
+        }
+        return;
+    }
+
+    // Varargs method - need to handle variable arguments
+    assert(num_formals > 0);
+    TypeSymbol* varargs_type = method -> FormalParameter(num_formals - 1) -> Type();
+    assert(varargs_type -> IsArray());
+    TypeSymbol* component_type = varargs_type -> ArraySubtype();
+
+    // Convert non-varargs parameters normally
+    unsigned num_fixed = num_formals - 1;
+    for (unsigned i = 0; i < num_fixed && i < num_args; i++)
     {
         AstExpression* expr = args -> Argument(i);
         if (expr -> Type() != method -> FormalParameter(i) -> Type())
@@ -5195,6 +5848,67 @@ void Semantic::MethodInvocationConversion(AstArguments* args,
                 ConvertToType(expr, method -> FormalParameter(i) -> Type());
         }
     }
+
+    // Handle varargs parameter
+    if (num_args == num_formals)
+    {
+        // Exact match - last argument might be an array or single element
+        AstExpression* last_arg = args -> Argument(num_args - 1);
+        if (last_arg -> Type() == varargs_type)
+        {
+            // Already an array of correct type - no wrapping needed
+            return;
+        }
+        // Fall through to wrap single element in array
+    }
+
+    // Need to wrap varargs arguments in an array
+    // Create: new ComponentType[] { arg1, arg2, ... }
+    StoragePool* ast_pool = compilation_unit -> ast_pool;
+    TokenIndex loc = args -> left_parenthesis_token;
+
+    AstArrayCreationExpression* array_creation = ast_pool -> GenArrayCreationExpression();
+    array_creation -> new_token = loc;
+
+    // Create array type
+    AstName* component_name = ast_pool -> GenName(loc);
+    component_name -> symbol = component_type;
+    AstTypeName* type_name = ast_pool -> GenTypeName(component_name);
+    AstBrackets* brackets = ast_pool -> GenBrackets(loc, loc);
+    brackets -> dims = 1;
+    AstArrayType* array_type = ast_pool -> GenArrayType(type_name, brackets);
+    array_type -> symbol = varargs_type;
+    array_creation -> array_type = array_type;
+
+    // Create array initializer with varargs arguments
+    unsigned num_varargs = (num_args >= num_fixed) ? (num_args - num_fixed) : 0;
+    AstArrayInitializer* initializer = ast_pool -> GenArrayInitializer();
+    initializer -> left_brace_token = loc;
+    initializer -> right_brace_token = loc;
+    initializer -> AllocateVariableInitializers(num_varargs);
+
+    for (unsigned i = num_fixed; i < num_args; i++)
+    {
+        AstExpression* vararg = args -> Argument(i);
+        // Convert to component type if needed
+        if (vararg -> Type() != component_type)
+            vararg = ConvertToType(vararg, component_type);
+        initializer -> AddVariableInitializer(vararg);
+    }
+
+    array_creation -> array_initializer_opt = initializer;
+    array_creation -> symbol = varargs_type;
+
+    // Replace varargs arguments with the single array expression
+    // Note: We can't resize the arguments array, so we replace in place
+    // The extra arguments will remain but the method signature expects only num_formals
+    // Special case: if num_args < num_formals, we can't modify arguments here
+    // The bytecode generator will handle this case
+    if (num_args >= num_formals)
+    {
+        args -> Argument(num_fixed) = array_creation;
+    }
+    // else: bytecode generator will create empty array when needed
 }
 
 
@@ -6629,7 +7343,38 @@ void Semantic::ProcessInstanceofExpression(Ast* expr)
                        left_type -> Name());
         instanceof -> symbol = control.no_type;
     }
-    // can left_type (source) be cast into right_type
+    // Check for illegal instanceof with parameterized types
+    // Due to type erasure, instanceof cannot check type arguments at runtime
+    // Example: obj instanceof List<String> is illegal
+    else if (control.option.source >= JikesOption::SDK1_5)
+    {
+        AstTypeName* type_name = instanceof -> type -> TypeNameCast();
+        if (type_name && type_name -> type_arguments_opt)
+        {
+            // instanceof with parameterized type is illegal due to type erasure
+            // Use instanceof with raw type and cast to parameterized type instead
+            ReportSemError(SemanticError::INVALID_INSTANCEOF_CONVERSION,
+                           instanceof -> type,
+                           left_type -> ContainingPackageName(),
+                           left_type -> ExternalName(),
+                           right_type -> ContainingPackageName(),
+                           right_type -> ExternalName());
+            instanceof -> symbol = control.no_type;
+        }
+        // can left_type (source) be cast into right_type
+        else if (! CanCastConvert(right_type, left_type,
+                                  instanceof -> instanceof_token))
+        {
+            ReportSemError(SemanticError::INVALID_INSTANCEOF_CONVERSION,
+                           expr, left_type -> ContainingPackageName(),
+                           left_type -> ExternalName(),
+                           right_type -> ContainingPackageName(),
+                           right_type -> ExternalName());
+            instanceof -> symbol = control.no_type;
+        }
+        else instanceof -> symbol = control.boolean_type;
+    }
+    // Pre-1.5 behavior
     else if (! CanCastConvert(right_type, left_type,
                               instanceof -> instanceof_token))
     {

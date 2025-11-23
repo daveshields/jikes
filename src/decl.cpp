@@ -7,6 +7,8 @@
 #include "spell.h"
 #include "option.h"
 #include "stream.h"
+#include "typeparam.h"
+#include "paramtype.h"
 
 #ifdef HAVE_JIKES_NAMESPACE
 namespace Jikes { // Open namespace Jikes block
@@ -493,16 +495,28 @@ void Semantic::ProcessImports()
             compilation_unit -> ImportDeclaration(i);
         if (import_declaration -> static_token_opt)
         {
-            // TODO: Add static import support for 1.5.
-            //      if (control.option.source < JikesOption::SDK1_5)
+            if (control.option.source < JikesOption::SDK1_5)
             {
                 ReportSemError(SemanticError::STATIC_IMPORT_UNSUPPORTED,
                                import_declaration -> static_token_opt);
             }
+            else
+            {
+                // Java 5: Process static imports
+                if (import_declaration -> star_token_opt)
+                    ProcessStaticImportOnDemandDeclaration(import_declaration);
+                else
+                    ProcessSingleStaticImportDeclaration(import_declaration);
+            }
         }
-        if (import_declaration -> star_token_opt)
-            ProcessTypeImportOnDemandDeclaration(import_declaration);
-        else ProcessSingleTypeImportDeclaration(import_declaration);
+        else
+        {
+            // Regular type imports
+            if (import_declaration -> star_token_opt)
+                ProcessTypeImportOnDemandDeclaration(import_declaration);
+            else
+                ProcessSingleTypeImportDeclaration(import_declaration);
+        }
     }
 }
 
@@ -517,8 +531,15 @@ void Semantic::ProcessTypeHeader(AstClassDeclaration* declaration)
         declaration -> class_body -> semantic_environment -> Type();
     assert(! type -> HeaderProcessed() || type -> Bad());
     type -> MarkHeaderProcessed();
+
+    // Set processing_type so ThisType() works during header processing
+    processing_type = type;
+
     if (type -> Bad())
+    {
+        processing_type = NULL;
         return;
+    }
 
     //
     // Special case certain classes in java.lang.  We can't use the
@@ -645,6 +666,9 @@ void Semantic::ProcessTypeHeader(AstClassDeclaration* declaration)
                        type -> ContainingPackageName(),
                        type -> ExternalName());
     }
+
+    // Clear processing_type after header processing
+    processing_type = NULL;
 }
 
 
@@ -654,8 +678,11 @@ void Semantic::ProcessTypeHeader(AstEnumDeclaration* declaration)
         declaration -> class_body -> semantic_environment -> Type();
     assert(! type -> HeaderProcessed() || type -> Bad());
     type -> MarkHeaderProcessed();
-    // TODO: Add enum support for 1.5.
-//      if (control.option.source < JikesOption::SDK1_5)
+
+    // Set processing_type so ThisType() works during header processing
+    processing_type = type;
+
+    if (control.option.source < JikesOption::SDK1_5)
     {
         ReportSemError(SemanticError::ENUM_TYPE_UNSUPPORTED,
                        declaration -> enum_token);
@@ -663,20 +690,27 @@ void Semantic::ProcessTypeHeader(AstEnumDeclaration* declaration)
         type -> MarkBad();
     }
     if (type -> Bad())
+    {
+        processing_type = NULL;
         return;
+    }
 
     //
     // Process the supertypes.
     //
     type -> super = control.Enum();
     type -> supertypes_closure -> AddElement(control.Enum());
-    type -> MarkEnum(); // Since ACC_ENUM is only for enum constants.
+    type -> MarkEnum();
+    type -> SetACC_ENUM(); // JVM spec requires ACC_ENUM flag for enum types
     control.Enum() -> subtypes -> AddElement(type);
     AddDependence(type, type -> super);
     for (unsigned i = 0; i < declaration -> NumInterfaces(); i++)
         ProcessSuperinterface(type, declaration -> Interface(i));
     // there will not be a cycle
     assert(! type -> supertypes_closure -> IsElement(type));
+
+    // Clear processing_type after header processing
+    processing_type = NULL;
 }
 
 
@@ -686,6 +720,10 @@ void Semantic::ProcessTypeHeader(AstInterfaceDeclaration* declaration)
         declaration -> class_body -> semantic_environment -> Type();
     assert(! type -> HeaderProcessed() || type -> Bad());
     type -> MarkHeaderProcessed();
+
+    // Set processing_type so ThisType() works during header processing
+    processing_type = type;
+
     if (declaration -> type_parameters_opt)
         ProcessTypeParameters(type, declaration -> type_parameters_opt);
 
@@ -711,6 +749,9 @@ void Semantic::ProcessTypeHeader(AstInterfaceDeclaration* declaration)
                        type -> ContainingPackageName(),
                        type -> ExternalName());
     }
+
+    // Clear processing_type after header processing
+    processing_type = NULL;
 }
 
 
@@ -720,8 +761,11 @@ void Semantic::ProcessTypeHeader(AstAnnotationDeclaration* declaration)
         declaration -> class_body -> semantic_environment -> Type();
     assert(! type -> HeaderProcessed() || type -> Bad());
     type -> MarkHeaderProcessed();
-    // TODO: Add annotation support for 1.5.
-//      if (control.option.source < JikesOption::SDK1_5)
+
+    // Set processing_type so ThisType() works during header processing
+    processing_type = type;
+
+    if (control.option.source < JikesOption::SDK1_5)
     {
         ReportSemError(SemanticError::ANNOTATION_TYPE_UNSUPPORTED,
                        declaration -> interface_token - 1,
@@ -735,6 +779,9 @@ void Semantic::ProcessTypeHeader(AstAnnotationDeclaration* declaration)
     AddDependence(type, control.Object());
     type -> AddInterface(control.Annotation());
     AddDependence(type, control.Annotation());
+
+    // Clear processing_type after header processing
+    processing_type = NULL;
 }
 
 
@@ -797,11 +844,386 @@ void Semantic::ProcessSuperinterface(TypeSymbol* base_type, AstTypeName* name)
 //
 // Processes the type parameters of a class or interface.
 //
-void Semantic::ProcessTypeParameters(TypeSymbol* /*type*/,
+void Semantic::ProcessTypeParameters(TypeSymbol* type,
                                      AstTypeParameters* parameters)
 {
-    // TODO: Add generics support for 1.5.
-    ReportSemError(SemanticError::TYPE_PARAMETERS_UNSUPPORTED, parameters);
+    if (! parameters)
+        return;
+
+    // Process each type parameter declaration
+    for (unsigned i = 0; i < parameters -> NumTypeParameters(); i++)
+    {
+        AstTypeParameter* param_ast = parameters -> TypeParameter(i);
+
+        // Get the name of the type parameter
+        const NameSymbol* name_symbol =
+            lex_stream -> NameSymbol(param_ast -> identifier_token);
+
+        // Check for duplicate type parameter names
+        for (unsigned j = 0; j < i; j++)
+        {
+            AstTypeParameter* prev_param = parameters -> TypeParameter(j);
+            const NameSymbol* prev_name =
+                lex_stream -> NameSymbol(prev_param -> identifier_token);
+
+            if (name_symbol == prev_name)
+            {
+                // Duplicate type parameter - report error and skip
+                ReportSemError(SemanticError::DUPLICATE_TYPE_PARAMETER,
+                              param_ast -> identifier_token,
+                              name_symbol -> Name());
+                param_ast -> symbol = NULL;
+                continue;
+            }
+        }
+
+        // Create the TypeParameterSymbol
+        TypeParameterSymbol* type_param =
+            new TypeParameterSymbol(name_symbol, type, i);
+
+        // Store it in the AST node
+        param_ast -> symbol = type_param;
+
+        // Add to the containing type's type parameters
+        type -> AddTypeParameter(type_param);
+
+        // Process bounds (extends clauses)
+        // NOTE: We defer bound processing because FindType requires a semantic
+        // environment stack which isn't set up during header processing.
+        // Bounds will be validated later during semantic analysis.
+        // For now, we'll try a simple name lookup.
+        for (unsigned j = 0; j < param_ast -> NumBounds(); j++)
+        {
+            AstTypeName* bound_ast = param_ast -> Bound(j);
+            NameSymbol* bound_name = lex_stream -> NameSymbol(bound_ast -> name -> identifier_token);
+
+            // Simple lookup in current package or java.lang
+            TypeSymbol* bound_type = NULL;
+
+            // Try to find in the current package
+            PackageSymbol* package = type -> ContainingPackage();
+            if (package)
+            {
+                bound_type = package -> FindTypeSymbol(bound_name);
+            }
+
+            // If not found, try java.lang package
+            if (!bound_type)
+            {
+                PackageSymbol* java_lang = control.ProcessPackage(StringConstant::US_java_SL_lang);
+                if (java_lang)
+                {
+                    bound_type = java_lang -> FindTypeSymbol(bound_name);
+
+                    // If still not found, try to read the type from source
+                    if (!bound_type)
+                    {
+                        FileSymbol* file_symbol = Control::GetJavaFile(java_lang, bound_name);
+                        if (file_symbol)
+                        {
+                            ReadType(file_symbol, java_lang, bound_name, bound_ast -> name -> identifier_token);
+                            bound_type = java_lang -> FindTypeSymbol(bound_name);
+                        }
+                    }
+                }
+            }
+
+            if (bound_type)
+            {
+                // TODO: Add proper validation for final classes in bounds
+                // TODO: Validate that only first bound can be a class
+                type_param -> AddBound(bound_type);
+            }
+            // If bound_type is still NULL, we'll report an error later
+        }
+    }
+}
+
+
+//
+// Process type parameters for a generic method
+//
+void Semantic::ProcessMethodTypeParameters(MethodSymbol* method,
+                                           AstTypeParameters* parameters)
+{
+    if (! parameters)
+        return;
+
+    // Process each type parameter declaration
+    for (unsigned i = 0; i < parameters -> NumTypeParameters(); i++)
+    {
+        AstTypeParameter* param_ast = parameters -> TypeParameter(i);
+
+        // Get the name of the type parameter
+        const NameSymbol* name_symbol =
+            lex_stream -> NameSymbol(param_ast -> identifier_token);
+
+        // Check for duplicate type parameter names
+        for (unsigned j = 0; j < i; j++)
+        {
+            AstTypeParameter* prev_param = parameters -> TypeParameter(j);
+            const NameSymbol* prev_name =
+                lex_stream -> NameSymbol(prev_param -> identifier_token);
+
+            if (name_symbol == prev_name)
+            {
+                // Duplicate type parameter - report error and skip
+                ReportSemError(SemanticError::DUPLICATE_TYPE_PARAMETER,
+                              param_ast -> identifier_token,
+                              name_symbol -> Name());
+                param_ast -> symbol = NULL;
+                continue;
+            }
+        }
+
+        // Create the TypeParameterSymbol with method as owner
+        TypeParameterSymbol* type_param =
+            new TypeParameterSymbol(name_symbol, method, i);
+
+        // Store it in the AST node
+        param_ast -> symbol = type_param;
+
+        // Add to the containing method's type parameters
+        method -> AddTypeParameter(type_param);
+
+        // Process bounds (extends clauses)
+        // NOTE: Using simple name lookup to avoid semantic environment stack issues
+        for (unsigned j = 0; j < param_ast -> NumBounds(); j++)
+        {
+            AstTypeName* bound_ast = param_ast -> Bound(j);
+            NameSymbol* bound_name = lex_stream -> NameSymbol(bound_ast -> name -> identifier_token);
+
+            // Simple lookup in containing type's package or java.lang
+            TypeSymbol* bound_type = NULL;
+
+            // Try to find in the containing type's package
+            TypeSymbol* containing_type = method -> containing_type;
+            if (containing_type)
+            {
+                PackageSymbol* package = containing_type -> ContainingPackage();
+                if (package)
+                {
+                    bound_type = package -> FindTypeSymbol(bound_name);
+                }
+            }
+
+            // If not found, try java.lang package
+            if (!bound_type)
+            {
+                PackageSymbol* java_lang = control.ProcessPackage(StringConstant::US_java_SL_lang);
+                if (java_lang)
+                {
+                    bound_type = java_lang -> FindTypeSymbol(bound_name);
+                }
+            }
+
+            if (bound_type)
+            {
+                type_param -> AddBound(bound_type);
+            }
+        }
+    }
+}
+
+
+//
+// Process type arguments for a parameterized type (e.g., List<String>)
+//
+// Process type arguments and optionally create a ParameterizedType
+// Returns the ParameterizedType if one was created, NULL otherwise
+//
+ParameterizedType* Semantic::ProcessTypeArguments(TypeSymbol* base_type,
+                                                   AstTypeArguments* type_arguments)
+{
+    if (! type_arguments)
+        return NULL;
+
+    // Ensure the type header is processed before checking if it's generic
+    // This is necessary when the base type is defined in the same compilation unit
+    // but hasn't been processed yet
+    if (! base_type -> HeaderProcessed() && base_type -> declaration)
+    {
+        base_type -> ProcessTypeHeaders();
+    }
+
+    // Check if the base type is actually a generic type
+    if (! base_type -> IsGeneric())
+    {
+        ReportSemError(SemanticError::TYPE_MAY_NOT_HAVE_PARAMETERS,
+                      type_arguments,
+                      base_type -> ContainingPackageName(),
+                      base_type -> ExternalName());
+        return NULL;
+    }
+
+    // Validate arity (number of type arguments matches number of type parameters)
+    unsigned num_args = type_arguments -> NumTypeArguments();
+    unsigned num_params = base_type -> NumTypeParameters();
+
+    if (num_args != num_params)
+    {
+        ReportSemError(SemanticError::MISMATCHED_TYPE_PARAMETER_COUNT,
+                      type_arguments,
+                      base_type -> ContainingPackageName(),
+                      base_type -> ExternalName());
+        return NULL;
+    }
+
+    // Process each type argument
+    for (unsigned i = 0; i < num_args; i++)
+    {
+        AstType* type_arg_ast = type_arguments -> TypeArgument(i);
+
+        // Process the type argument (recursively handles nested type arguments)
+        ProcessType(type_arg_ast);
+
+        TypeSymbol* arg_type = type_arg_ast -> symbol;
+
+        if (! arg_type || arg_type -> Bad())
+            continue;
+
+        // Validate that type argument satisfies bounds of type parameter
+        TypeParameterSymbol* type_param = base_type -> TypeParameter(i);
+
+        // Wildcards have special handling - check their bounds separately
+        AstWildcard* wildcard = type_arg_ast -> WildcardCast();
+        if (wildcard)
+        {
+            // For unbounded wildcards (?), no validation needed
+            // For bounded wildcards (? extends T, ? super T), bounds are validated when parsing
+            continue;
+        }
+
+        // Check each bound of the type parameter
+        for (unsigned j = 0; j < type_param -> NumBounds(); j++)
+        {
+            TypeSymbol* bound = type_param -> Bound(j);
+
+            // Check if arg_type is a subtype of the bound
+            if (! arg_type -> IsSubtype(bound))
+            {
+                // Type argument doesn't satisfy bound
+                ReportSemError(SemanticError::TYPE_ARGUMENT_FAILS_BOUNDS,
+                              type_arg_ast,
+                              arg_type -> ContainingPackageName(),
+                              arg_type -> ExternalName(),
+                              type_param -> Name(),
+                              bound -> ContainingPackageName(),
+                              bound -> ExternalName());
+                break; // Only report first bound violation
+            }
+        }
+
+        // If no explicit bounds, default bound is Object - all reference types satisfy this
+        // Primitive types cannot be type arguments (enforced elsewhere)
+    }
+
+    // At this point, all type arguments are valid
+    // Create a ParameterizedType to track the type arguments
+    Tuple<Type*>* type_arg_tuple = new Tuple<Type*>(num_args);
+    for (unsigned i = 0; i < num_args; i++)
+    {
+        AstType* type_arg_ast = type_arguments -> TypeArgument(i);
+        // For now, we just store the TypeSymbol as a Type*
+        // In full implementation, we'd convert wildcards, nested parameterized types, etc.
+        TypeSymbol* arg_sym = type_arg_ast -> symbol;
+        if (! arg_sym || arg_sym -> Bad())
+            arg_sym = control.no_type; // Use placeholder for bad types
+        type_arg_tuple -> Next() = new Type(arg_sym);
+    }
+
+    ParameterizedType* param_type = new ParameterizedType(base_type, type_arg_tuple);
+    return param_type;
+}
+
+
+//
+// Generate bridge methods for generic method overrides
+//
+// Bridge methods are needed when a method in a subclass overrides a method
+// from a superclass, and the erased signatures differ. This happens with
+// covariant return types in generics.
+//
+// Example:
+//   class Box<T> { T get() {...} }
+//   class StringBox extends Box<String> { String get() {...} }
+//
+// After erasure, Box.get() returns Object, but StringBox.get() returns String.
+// We generate a bridge: Object get() { return (Object)this.get(); }
+//
+void Semantic::GenerateBridgeMethods(TypeSymbol* type)
+{
+    if (! type -> expanded_method_table)
+        return;
+
+    // Iterate through all methods in this type
+    for (unsigned i = 0; i < type -> NumMethodSymbols(); i++)
+    {
+        MethodSymbol* method = type -> MethodSym(i);
+
+        // Skip constructors, static methods, and private methods
+        if (method -> Identity() == control.init_name_symbol ||
+            method -> ACC_STATIC() ||
+            method -> ACC_PRIVATE())
+        {
+            continue;
+        }
+
+        // Look for overridden methods in superclasses
+        if (! type -> super)
+            continue;
+
+        // Search for method with same name in superclass
+        MethodShadowSymbol* shadow = type -> expanded_method_table ->
+            FindOverloadMethodShadow(method, this, type -> declaration -> identifier_token);
+
+        if (! shadow)
+            continue;
+
+        // Check all overridden methods for signature mismatches
+        for (unsigned j = 0; j < shadow -> NumConflicts(); j++)
+        {
+            MethodSymbol* super_method = shadow -> Conflict(j);
+
+            // Skip if same method or not from superclass
+            if (super_method == method ||
+                ! method -> containing_type -> IsSubclass(super_method -> containing_type))
+            {
+                continue;
+            }
+
+            // Check if erased signatures differ (covariant return type case)
+            if (method -> Type() != super_method -> Type())
+            {
+                // Need bridge method: super_method signature -> method
+                // Create bridge method with super_method's signature
+                MethodSymbol* bridge = new MethodSymbol(method -> Identity());
+                bridge -> SetContainingType(type);
+                bridge -> SetType(super_method -> Type());
+                bridge -> SetFlags(method -> Flags() | AccessFlags::ACCESS_SYNTHETIC | AccessFlags::ACCESS_BRIDGE);
+                bridge -> SetBridgeTarget(method);
+                bridge -> SetBlockSymbol(new BlockSymbol(1)); // Minimal block for bytecode generation
+
+                // Copy parameter types from super_method
+                for (unsigned k = 0; k < super_method -> NumFormalParameters(); k++)
+                {
+                    VariableSymbol* param = super_method -> FormalParameter(k);
+                    VariableSymbol* new_param = new VariableSymbol(param -> Identity());
+                    new_param -> SetType(param -> Type());
+                    new_param -> SetFlags(param -> Flags());
+                    new_param -> SetOwner(bridge);
+                    bridge -> AddFormalParameter(new_param);
+                }
+
+                // Set signature (erased signature from super_method)
+                bridge -> SetSignature(control);
+
+                // Add bridge to method table
+                type -> InsertMethodSymbol(bridge);
+                method -> AddGeneratedBridge(bridge);
+            }
+        }
+    }
 }
 
 
@@ -977,6 +1399,63 @@ inline void Semantic::ProcessFieldMembers(AstClassBody* class_body)
     for (i = 0; i < class_body -> NumClassVariables(); i++)
         ProcessFieldDeclaration(class_body -> ClassVariable(i));
     ThisType() -> MarkFieldMembersProcessed();
+}
+
+
+//
+// Process enum constant declarations for enum types
+//
+inline void Semantic::ProcessEnumConstantMembers(AstClassBody* class_body)
+{
+    // Check if this class body belongs to an enum
+    if (! class_body -> owner)
+        return;
+
+    AstEnumDeclaration* enum_decl = class_body -> owner -> EnumDeclarationCast();
+    if (! enum_decl)
+        return;
+
+    TypeSymbol* enum_type = ThisType();
+    assert(enum_type -> HeaderProcessed());
+    assert(enum_type -> IsEnum());
+
+    // Process each enum constant
+    for (unsigned i = 0; i < enum_decl -> NumEnumConstants(); i++)
+    {
+        AstEnumConstant* enum_constant = enum_decl -> EnumConstant(i);
+
+        // Set the ordinal (sequential position)
+        enum_constant -> ordinal = i;
+
+        // Get the constant's name
+        NameSymbol* name_symbol =
+            lex_stream -> NameSymbol(enum_constant -> identifier_token);
+
+        // Check for duplicate constant names
+        if (enum_type -> FindVariableSymbol(name_symbol))
+        {
+            ReportSemError(SemanticError::DUPLICATE_FIELD,
+                           enum_constant -> identifier_token,
+                           name_symbol -> Name(),
+                           enum_type -> Name(),
+                           enum_type -> FindVariableSymbol(name_symbol) -> FileLoc());
+            continue;
+        }
+
+        // Create a static final field for this enum constant
+        VariableSymbol* field = enum_type -> InsertVariableSymbol(name_symbol);
+        field -> SetType(enum_type); // Type is the enum type itself
+        field -> SetFlags(ProcessEnumConstantModifiers(enum_constant));
+        field -> SetOwner(enum_type);
+        field -> SetLocation();
+
+        // Link the AST node to the symbol
+        enum_constant -> field_symbol = field;
+
+        // Mark as deprecated if needed
+        if (lex_stream -> IsDeprecated(enum_constant -> LeftToken()))
+            field -> MarkDeprecated();
+    }
 }
 
 
@@ -1186,6 +1665,12 @@ void Semantic::ProcessMembers(AstClassBody* class_body)
     ProcessConstructorMembers(class_body);
     ProcessMethodMembers(class_body);
     ProcessFieldMembers(class_body);
+    ProcessEnumConstantMembers(class_body); // Process enum constants if this is an enum
+
+    // Add synthetic methods for enums (values(), valueOf())
+    if (this_type -> IsEnum())
+        AddEnumSyntheticMethods(this_type);
+
     ProcessClassBodyForEffectiveJavaChecks(class_body);
 
     delete this_type -> innertypes_closure; // save some space !!!
@@ -1397,6 +1882,11 @@ void Semantic::CompleteSymbolTable(AstClassBody* class_body)
     //
     ThisVariable() = NULL;
     ThisMethod() = NULL;
+
+    //
+    // Generate bridge methods for generic covariant overrides
+    //
+    GenerateBridgeMethods(this_type);
 
     //
     // Recursively process all inner types
@@ -2020,6 +2510,131 @@ void Semantic::ProcessSingleTypeImportDeclaration(AstImportDeclaration* import_d
 }
 
 
+//
+// Java 5: Process a single static import declaration
+// Example: import static java.lang.Math.PI;
+//
+void Semantic::ProcessSingleStaticImportDeclaration(AstImportDeclaration* import_declaration)
+{
+    AstName* name = import_declaration -> name;
+
+    // For "import static pkg.Type.member", we need to:
+    // 1. Resolve pkg.Type (everything except the last identifier)
+    // 2. Find the static member in that type
+
+    // The name should be qualified (e.g., java.lang.Math.PI)
+    if (!name -> base_opt)
+    {
+        ReportSemError(SemanticError::INVALID_STATIC_IMPORT,
+                       name -> identifier_token,
+                       lex_stream -> NameString(name -> identifier_token));
+        return;
+    }
+
+    // Resolve the type part (everything except the last component)
+    ProcessImportQualifiedName(name -> base_opt);
+
+    // Check if resolution succeeded
+    if (!name -> base_opt || !name -> base_opt -> symbol)
+    {
+        // Resolution failed, error already reported
+        return;
+    }
+
+    Symbol* symbol = name -> base_opt -> symbol;
+
+    // The symbol must be a type, not a package
+    PackageSymbol* package = symbol -> PackageCast();
+    TypeSymbol* type = symbol -> TypeCast();
+
+    if (package || !type)
+    {
+        ReportSemError(SemanticError::INVALID_STATIC_IMPORT,
+                       name -> identifier_token,
+                       lex_stream -> NameString(name -> identifier_token));
+        return;
+    }
+
+    if (type -> Bad())
+    {
+        // Avoid cascading errors
+        return;
+    }
+
+    // Get the member name (last component)
+    if (!name || name -> identifier_token == 0)
+    {
+        // Invalid token
+        return;
+    }
+
+    NameSymbol* member_name = lex_stream -> NameSymbol(name -> identifier_token);
+    if (!member_name)
+    {
+        // Failed to get member name
+        return;
+    }
+
+    // Store the import information for lazy resolution during name lookup
+    // We don't validate that the member exists here because:
+    // 1. The type might not be fully processed yet (source files)
+    // 2. We want to defer resolution until the member is actually used
+    // 3. This avoids circular dependency issues during compilation
+
+    // Check for duplicates
+    for (unsigned i = 0; i < single_static_imports.Length(); i++)
+    {
+        StaticImportInfo* info = single_static_imports[i];
+        if (!info)
+            continue;
+        if (info -> type == type && info -> member_name == member_name)
+            return; // Duplicate, ignore
+    }
+
+    // Create and store the import info
+    StaticImportInfo* info = new StaticImportInfo();
+    if (!info)
+    {
+        // Out of memory?
+        return;
+    }
+
+    info -> type = type;
+    info -> member_name = member_name;
+    single_static_imports.Next() = info;
+}
+
+
+//
+// Java 5: Process a static import-on-demand declaration
+// Example: import static java.lang.Math.*;
+//
+void Semantic::ProcessStaticImportOnDemandDeclaration(AstImportDeclaration* import_declaration)
+{
+    ProcessImportQualifiedName(import_declaration -> name);
+    TypeSymbol* type = import_declaration -> name -> Type();
+
+    if (!type)
+    {
+        // Error already reported
+        return;
+    }
+
+    // Ensure at least headers are processed
+    if (type -> SourcePending())
+        control.ProcessHeaders(type -> file_symbol);
+
+    // Check for duplicates
+    for (unsigned i = 0; i < static_on_demand_imports.Length(); i++)
+    {
+        if (static_on_demand_imports[i] == type)
+            return;
+    }
+
+    static_on_demand_imports.Next() = type;
+}
+
+
 void Semantic::ProcessFieldDeclaration(AstFieldDeclaration* field_declaration)
 {
     TypeSymbol* this_type = ThisType();
@@ -2100,6 +2715,14 @@ void Semantic::ProcessFieldDeclaration(AstFieldDeclaration* field_declaration)
             variable -> SetFlags(access_flags);
             variable -> SetOwner(this_type);
             variable -> declarator = variable_declarator;
+            variable -> field_declaration = field_declaration;
+
+            // Copy parameterized type information if present
+            AstTypeName* type_name = field_declaration -> type -> TypeNameCast();
+            if (type_name && type_name -> parameterized_type)
+            {
+                variable -> parameterized_type = type_name -> parameterized_type;
+            }
             if (must_be_constant &&
                 (dims || ! variable_declarator -> variable_initializer_opt ||
                  (! field_type -> Primitive() &&
@@ -2210,11 +2833,23 @@ void Semantic::ProcessConstructorDeclaration(AstConstructorDeclaration* construc
     if (this_type -> ACC_STRICTFP())
         access_flags.SetACC_STRICTFP();
 
+    // Process type parameters for generic constructors
+    // Generic constructors have their own type parameters separate from the class
+    // Example: <T> MyClass(T arg) { ... }
+    MethodSymbol* temp_constructor = NULL;
     if (constructor_declaration -> type_parameters_opt)
     {
-        // TODO: Add generics support for 1.5.
-        ReportSemError(SemanticError::TYPE_PARAMETERS_UNSUPPORTED,
-                       constructor_declaration -> type_parameters_opt);
+        // Create temporary constructor to hold type parameters during processing
+        temp_constructor = new MethodSymbol(control.init_name_symbol);
+        temp_constructor -> SetContainingType(this_type);
+
+        MethodSymbol* saved_method = ThisMethod();
+        ThisMethod() = temp_constructor;
+
+        ProcessMethodTypeParameters(temp_constructor,
+                                    constructor_declaration -> type_parameters_opt);
+
+        ThisMethod() = saved_method;
     }
 
     AstMethodDeclarator* constructor_declarator =
@@ -2264,6 +2899,30 @@ void Semantic::ProcessConstructorDeclaration(AstConstructorDeclaration* construc
     // All types need a spot for "this".
     block_symbol -> max_variable_index = 1;
 
+    // Enum constructors have two implicit parameters: String name, int ordinal
+    // These must be added before user-defined parameters
+    // But NOT for java.lang.Enum itself - it declares them explicitly
+    VariableSymbol* enum_name_param = NULL;
+    VariableSymbol* enum_ordinal_param = NULL;
+    if (this_type -> IsEnum() && this_type != control.Enum())
+    {
+        // Add name parameter (String)
+        NameSymbol* name_sym = control.FindOrInsertName(L"name", 4);
+        enum_name_param = block_symbol -> InsertVariableSymbol(name_sym);
+        enum_name_param -> SetType(control.String());
+        enum_name_param -> SetLocalVariableIndex(block_symbol -> max_variable_index++);
+        enum_name_param -> MarkComplete();
+        enum_name_param -> SetACC_SYNTHETIC();
+
+        // Add ordinal parameter (int)
+        NameSymbol* ordinal_sym = control.FindOrInsertName(L"ordinal", 7);
+        enum_ordinal_param = block_symbol -> InsertVariableSymbol(ordinal_sym);
+        enum_ordinal_param -> SetType(control.int_type);
+        enum_ordinal_param -> SetLocalVariableIndex(block_symbol -> max_variable_index++);
+        enum_ordinal_param -> MarkComplete();
+        enum_ordinal_param -> SetACC_SYNTHETIC();
+    }
+
     ProcessFormalParameters(block_symbol, constructor_declarator);
 
     //
@@ -2306,6 +2965,18 @@ void Semantic::ProcessConstructorDeclaration(AstConstructorDeclaration* construc
         this0_variable -> SetACC_SYNTHETIC();
     }
 
+    // Add enum implicit parameters to constructor first
+    if (enum_name_param)
+    {
+        enum_name_param -> SetOwner(constructor);
+        constructor -> AddFormalParameter(enum_name_param);
+    }
+    if (enum_ordinal_param)
+    {
+        enum_ordinal_param -> SetOwner(constructor);
+        constructor -> AddFormalParameter(enum_ordinal_param);
+    }
+
     for (unsigned i = 0;
          i < constructor_declarator -> NumFormalParameters(); i++)
     {
@@ -2322,6 +2993,19 @@ void Semantic::ProcessConstructorDeclaration(AstConstructorDeclaration* construc
         symbol -> SetLocation();
         constructor -> AddFormalParameter(symbol);
     }
+
+    // Transfer type parameters from temp constructor to actual constructor
+    if (temp_constructor && temp_constructor -> NumTypeParameters() > 0)
+    {
+        for (unsigned i = 0; i < temp_constructor -> NumTypeParameters(); i++)
+        {
+            TypeParameterSymbol* type_param = temp_constructor -> TypeParameter(i);
+            type_param -> owner = constructor;  // Update owner to actual constructor
+            constructor -> AddTypeParameter(type_param);
+        }
+        delete temp_constructor;  // Clean up temporary
+    }
+
     constructor -> SetSignature(control);
 
     for (unsigned k = 0; k < constructor_declaration -> NumThrows(); k++)
@@ -2351,7 +3035,11 @@ void Semantic::AddDefaultConstructor(TypeSymbol* type)
     constructor -> SetType(type);
     constructor -> SetContainingType(type);
     constructor -> SetBlockSymbol(block_symbol);
-    if (type -> ACC_PUBLIC())
+
+    // Enum constructors must be private
+    if (type -> IsEnum())
+        constructor -> SetACC_PRIVATE();
+    else if (type -> ACC_PUBLIC())
         constructor -> SetACC_PUBLIC();
     else if (type -> ACC_PROTECTED())
         constructor -> SetACC_PROTECTED();
@@ -2360,6 +3048,31 @@ void Semantic::AddDefaultConstructor(TypeSymbol* type)
 
     if (type -> ACC_STRICTFP())
         constructor -> SetACC_STRICTFP();
+
+    // Enum constructors have two implicit parameters: String name, int ordinal
+    // But NOT for java.lang.Enum itself - it declares them explicitly
+    if (type -> IsEnum() && type != control.Enum())
+    {
+        // Add name parameter (String)
+        NameSymbol* name_sym = control.FindOrInsertName(L"name", 4);
+        VariableSymbol* name_param = block_symbol -> InsertVariableSymbol(name_sym);
+        name_param -> SetType(control.String());
+        name_param -> SetOwner(constructor);
+        name_param -> SetLocalVariableIndex(block_symbol -> max_variable_index++);
+        name_param -> MarkComplete();
+        name_param -> SetACC_SYNTHETIC();
+        constructor -> AddFormalParameter(name_param);
+
+        // Add ordinal parameter (int)
+        NameSymbol* ordinal_sym = control.FindOrInsertName(L"ordinal", 7);
+        VariableSymbol* ordinal_param = block_symbol -> InsertVariableSymbol(ordinal_sym);
+        ordinal_param -> SetType(control.int_type);
+        ordinal_param -> SetOwner(constructor);
+        ordinal_param -> SetLocalVariableIndex(block_symbol -> max_variable_index++);
+        ordinal_param -> MarkComplete();
+        ordinal_param -> SetACC_SYNTHETIC();
+        constructor -> AddFormalParameter(ordinal_param);
+    }
 
     if (type -> EnclosingType())
     {
@@ -2386,6 +3099,9 @@ void Semantic::AddDefaultConstructor(TypeSymbol* type)
         method_declarator -> left_parenthesis_token = left_loc;
         method_declarator -> right_parenthesis_token = right_loc;
 
+        // Enum AST formal parameters are created implicitly - the signature
+        // is set from the block symbol's variables above
+
         AstSuperCall* super_call = NULL;
         if (type != control.Object())
         {
@@ -2393,6 +3109,33 @@ void Semantic::AddDefaultConstructor(TypeSymbol* type)
             super_call -> super_token = left_loc;
             super_call -> arguments = compilation_unit -> ast_pool ->
                 GenArguments(left_loc, right_loc);
+
+            // For enums, pass name and ordinal parameters to super (Enum) constructor
+            if (type -> IsEnum())
+            {
+                super_call -> arguments -> AllocateArguments(2);
+
+                // Get the parameter symbols from the constructor's block symbol
+                // They were added earlier: name (index 1) and ordinal (index 2)
+                // (index 0 is 'this')
+                VariableSymbol* name_param = constructor -> block_symbol -> FindVariableSymbol(
+                    control.FindOrInsertName(L"name", 4));
+                VariableSymbol* ordinal_param = constructor -> block_symbol -> FindVariableSymbol(
+                    control.FindOrInsertName(L"ordinal", 7));
+
+                // Create name argument reference
+                AstName* name_ref = compilation_unit -> ast_pool -> GenName(left_loc);
+                if (name_param)
+                    name_ref -> symbol = name_param;
+                super_call -> arguments -> AddArgument(name_ref);
+
+                // Create ordinal argument reference
+                AstName* ordinal_ref = compilation_unit -> ast_pool -> GenName(left_loc);
+                if (ordinal_param)
+                    ordinal_ref -> symbol = ordinal_param;
+                super_call -> arguments -> AddArgument(ordinal_ref);
+            }
+
             super_call -> semicolon_token = right_loc;
         }
 
@@ -2421,6 +3164,49 @@ void Semantic::AddDefaultConstructor(TypeSymbol* type)
         constructor -> declaration = constructor_declaration;
         class_body -> default_constructor = constructor_declaration;
     }
+}
+
+
+void Semantic::AddEnumSyntheticMethods(TypeSymbol* enum_type)
+{
+    assert(enum_type -> IsEnum());
+
+    // Add synthetic values() method: public static EnumType[] values()
+    NameSymbol* values_name = control.FindOrInsertName(L"values", 6);
+    MethodSymbol* values_method = enum_type -> InsertMethodSymbol(values_name);
+
+    // Create array type for return value: EnumType[]
+    TypeSymbol* array_type = enum_type -> GetArrayType((Semantic*) this, 1);
+
+    values_method -> SetType(array_type);
+    values_method -> SetContainingType(enum_type);
+    values_method -> SetACC_PUBLIC();
+    values_method -> SetACC_STATIC();
+    values_method -> SetACC_SYNTHETIC();
+    values_method -> SetBlockSymbol(new BlockSymbol(0));
+    values_method -> SetSignature(control);
+
+    // Add synthetic valueOf(String) method: public static EnumType valueOf(String name)
+    NameSymbol* valueOf_name = control.FindOrInsertName(L"valueOf", 7);
+    MethodSymbol* valueOf_method = enum_type -> InsertMethodSymbol(valueOf_name);
+
+    valueOf_method -> SetType(enum_type);
+    valueOf_method -> SetContainingType(enum_type);
+    valueOf_method -> SetACC_PUBLIC();
+    valueOf_method -> SetACC_STATIC();
+    valueOf_method -> SetACC_SYNTHETIC();
+
+    // Create parameter: String name
+    BlockSymbol* block_symbol = new BlockSymbol(1);
+    NameSymbol* name_param_name = control.FindOrInsertName(L"name", 4);
+    VariableSymbol* name_param = block_symbol -> InsertVariableSymbol(name_param_name);
+    name_param -> SetType(control.String());
+    name_param -> SetLocalVariableIndex(0);
+    name_param -> MarkComplete();
+    valueOf_method -> AddFormalParameter(name_param);
+
+    valueOf_method -> SetBlockSymbol(block_symbol);
+    valueOf_method -> SetSignature(control);
 }
 
 
@@ -3290,8 +4076,7 @@ void Semantic::ProcessFormalParameters(BlockSymbol* block,
             assert(i == method_declarator -> NumFormalParameters() - 1);
             dims++;
             access_flags.SetACC_VARARGS();
-            // TODO: Add varargs support for 1.5.
-            //            if (control.option.source < JikesOption::SDK1_5)
+            if (control.option.source < JikesOption::SDK1_5)
             {
                 ReportSemError(SemanticError::VARARGS_UNSUPPORTED,
                                parameter -> ellipsis_token_opt);
@@ -3301,6 +4086,13 @@ void Semantic::ProcessFormalParameters(BlockSymbol* block,
         symbol -> SetFlags(access_flags);
         symbol -> MarkComplete();
         symbol -> MarkInitialized();
+
+        // Copy parameterized type information if present
+        AstTypeName* type_name = parameter -> type -> TypeNameCast();
+        if (type_name && type_name -> parameterized_type)
+        {
+            symbol -> parameterized_type = type_name -> parameterized_type;
+        }
 
         parameter -> formal_declarator -> symbol = symbol;
     }
@@ -3323,12 +4115,6 @@ void Semantic::ProcessMethodDeclaration(AstMethodDeclaration* method_declaration
     if (this_type -> ACC_STRICTFP())
         access_flags.SetACC_STRICTFP();
 
-    if (method_declaration -> type_parameters_opt)
-    {
-        // TODO: Add generics support for 1.5.
-        ReportSemError(SemanticError::TYPE_PARAMETERS_UNSUPPORTED,
-                       method_declaration -> type_parameters_opt);
-    }
     //
     // A method enclosed in an inner type may not be declared static.
     //
@@ -3341,6 +4127,27 @@ void Semantic::ProcessMethodDeclaration(AstMethodDeclaration* method_declaration
                        lex_stream -> NameString(method_declaration -> method_declarator -> identifier_token),
                        this_type -> Name(),
                        this_type -> FileLoc());
+    }
+
+    //
+    // For generic methods, we need to process type parameters BEFORE processing
+    // the return type, because the return type might reference the type parameters.
+    // We create a temporary method symbol just for this purpose.
+    //
+    AstMethodDeclarator* method_declarator =
+        method_declaration -> method_declarator;
+    NameSymbol* name_symbol =
+        lex_stream -> NameSymbol(method_declarator -> identifier_token);
+    MethodSymbol* temp_method = new MethodSymbol(name_symbol);
+    temp_method -> SetContainingType(this_type);
+
+    // Temporarily set ThisMethod so type parameter lookup works
+    MethodSymbol* saved_method = ThisMethod();
+    ThisMethod() = temp_method;
+
+    if (method_declaration -> type_parameters_opt)
+    {
+        ProcessMethodTypeParameters(temp_method, method_declaration -> type_parameters_opt);
     }
 
     //
@@ -3357,8 +4164,6 @@ void Semantic::ProcessMethodDeclaration(AstMethodDeclaration* method_declaration
     ProcessType(method_declaration -> type);
     TypeSymbol* method_type = method_declaration -> type -> symbol;
 
-    AstMethodDeclarator* method_declarator =
-        method_declaration -> method_declarator;
     if (method_declarator -> NumBrackets())
     {
         if (method_type == control.void_type)
@@ -3371,9 +4176,6 @@ void Semantic::ProcessMethodDeclaration(AstMethodDeclaration* method_declaration
         else ReportSemError(SemanticError::OBSOLESCENT_BRACKETS,
                             method_declarator);
     }
-
-    NameSymbol* name_symbol =
-        lex_stream -> NameSymbol(method_declarator -> identifier_token);
 
     if (name_symbol == this_type -> Identity())
     {
@@ -3402,6 +4204,10 @@ void Semantic::ProcessMethodDeclaration(AstMethodDeclaration* method_declaration
         new BlockSymbol(method_declarator -> NumFormalParameters());
     block_symbol -> max_variable_index = (access_flags.ACC_STATIC() ? 0 : 1);
     ProcessFormalParameters(block_symbol, method_declarator);
+
+    // Restore previous method context after processing return type and parameters
+    ThisMethod() = saved_method;
+
     if (! deprecated_type && deprecated_method)
         this_type -> ResetDeprecated();
 
@@ -3443,7 +4249,29 @@ void Semantic::ProcessMethodDeclaration(AstMethodDeclaration* method_declaration
         symbol -> SetLocation();
         method -> AddFormalParameter(symbol);
     }
+    // Transfer type parameters from temp_method to real method
+    for (unsigned i = 0; i < temp_method -> NumTypeParameters(); i++)
+    {
+        TypeParameterSymbol* type_param = temp_method -> TypeParameter(i);
+        type_param -> owner = method;  // Update owner from temp to real method
+        method -> AddTypeParameter(type_param);
+    }
+
+    // Propagate varargs flag from last parameter to method
+    if (method -> NumFormalParameters() > 0)
+    {
+        VariableSymbol* last_param =
+            method -> FormalParameter(method -> NumFormalParameters() - 1);
+        if (last_param -> ACC_VARARGS())
+        {
+            method -> SetACC_VARARGS();
+        }
+    }
+
     method -> SetSignature(control);
+
+    // Note: temp_method is not deleted to avoid issues with transferred type_parameters
+    // This is a small memory leak but acceptable for compilation phase
 
     for (unsigned k = 0; k < method_declaration -> NumThrows(); k++)
     {
@@ -3497,6 +4325,184 @@ TypeSymbol* Semantic::FindPrimitiveType(AstPrimitiveType* primitive_type)
     }
 
     return control.void_type;
+}
+
+
+//
+// Return the wrapper type for a primitive type, or NULL if not primitive.
+// Used for autoboxing conversions (JSR 201).
+//
+TypeSymbol* Semantic::GetWrapperType(TypeSymbol* type)
+{
+    if (!type || !type -> Primitive())
+        return NULL;
+
+    if (type == control.int_type)
+        return control.Integer();
+    if (type == control.boolean_type)
+        return control.Boolean();
+    if (type == control.byte_type)
+        return control.Byte();
+    if (type == control.char_type)
+        return control.Character();
+    if (type == control.short_type)
+        return control.Short();
+    if (type == control.long_type)
+        return control.Long();
+    if (type == control.float_type)
+        return control.Float();
+    if (type == control.double_type)
+        return control.Double();
+
+    return NULL;
+}
+
+
+//
+// Return the primitive type for a wrapper type, or NULL if not a wrapper.
+// Used for unboxing conversions (JSR 201).
+//
+TypeSymbol* Semantic::GetPrimitiveType(TypeSymbol* type)
+{
+    if (!type)
+        return NULL;
+
+    if (type == control.Integer())
+        return control.int_type;
+    if (type == control.Boolean())
+        return control.boolean_type;
+    if (type == control.Byte())
+        return control.byte_type;
+    if (type == control.Character())
+        return control.char_type;
+    if (type == control.Short())
+        return control.short_type;
+    if (type == control.Long())
+        return control.long_type;
+    if (type == control.Float())
+        return control.float_type;
+    if (type == control.Double())
+        return control.double_type;
+
+    return NULL;
+}
+
+
+//
+// Check if a boxing conversion exists from source to target type.
+// Boxing: primitive → wrapper (e.g., int → Integer)
+//
+bool Semantic::IsBoxingConversion(TypeSymbol* source, TypeSymbol* target)
+{
+    if (!source || !target)
+        return false;
+
+    return source -> Primitive() && GetWrapperType(source) == target;
+}
+
+
+//
+// Check if an unboxing conversion exists from source to target type.
+// Unboxing: wrapper → primitive (e.g., Integer → int)
+//
+bool Semantic::IsUnboxingConversion(TypeSymbol* source, TypeSymbol* target)
+{
+    if (!source || !target)
+        return false;
+
+    return target -> Primitive() && GetPrimitiveType(source) == target;
+}
+
+
+//
+// Get the valueOf(primitive) method for boxing a primitive type.
+// Returns the static valueOf method from the wrapper class.
+//
+MethodSymbol* Semantic::GetBoxingMethod(TypeSymbol* primitive_type)
+{
+    TypeSymbol* wrapper_type = GetWrapperType(primitive_type);
+    if (!wrapper_type)
+        return NULL;
+
+    // Find valueOf(primitive) method
+    NameSymbol* valueOf_name = control.FindOrInsertName(L"valueOf", 7);
+
+    for (unsigned i = 0; i < wrapper_type -> NumMethodSymbols(); i++)
+    {
+        MethodSymbol* method = wrapper_type -> MethodSym(i);
+        if (!method -> IsTyped())
+        {
+            // Process the method signature if not already done
+            method -> ProcessMethodSignature((Semantic*)this, 0);
+        }
+        if (!method -> IsTyped())
+            continue;  // Still not typed, skip it
+        if (method -> Identity() == valueOf_name &&
+            method -> ACC_STATIC() &&
+            method -> NumFormalParameters() == 1 &&
+            method -> FormalParameter(0) -> Type() == primitive_type)
+        {
+            return method;
+        }
+    }
+
+    return NULL;
+}
+
+
+//
+// Get the primitiveValue() method for unboxing a wrapper type.
+// Returns the instance method that extracts the primitive value.
+//
+MethodSymbol* Semantic::GetUnboxingMethod(TypeSymbol* wrapper_type)
+{
+    TypeSymbol* primitive_type = GetPrimitiveType(wrapper_type);
+    if (!primitive_type)
+        return NULL;
+
+    // Determine the method name (e.g., intValue, booleanValue)
+    const wchar_t* method_name = NULL;
+    if (primitive_type == control.int_type)
+        method_name = L"intValue";
+    else if (primitive_type == control.boolean_type)
+        method_name = L"booleanValue";
+    else if (primitive_type == control.byte_type)
+        method_name = L"byteValue";
+    else if (primitive_type == control.char_type)
+        method_name = L"charValue";
+    else if (primitive_type == control.short_type)
+        method_name = L"shortValue";
+    else if (primitive_type == control.long_type)
+        method_name = L"longValue";
+    else if (primitive_type == control.float_type)
+        method_name = L"floatValue";
+    else if (primitive_type == control.double_type)
+        method_name = L"doubleValue";
+    else
+        return NULL;
+
+    NameSymbol* unbox_name = control.FindOrInsertName(method_name, wcslen(method_name));
+
+    for (unsigned i = 0; i < wrapper_type -> NumMethodSymbols(); i++)
+    {
+        MethodSymbol* method = wrapper_type -> MethodSym(i);
+        if (!method -> IsTyped())
+        {
+            // Process the method signature if not already done
+            method -> ProcessMethodSignature((Semantic*)this, 0);
+        }
+        if (!method -> IsTyped())
+            continue;  // Still not typed, skip it
+        if (method -> Identity() == unbox_name &&
+            !method -> ACC_STATIC() &&
+            method -> NumFormalParameters() == 0 &&
+            method -> Type() == primitive_type)
+        {
+            return method;
+        }
+    }
+
+    return NULL;
 }
 
 
@@ -3615,8 +4621,42 @@ TypeSymbol* Semantic::FindType(TokenIndex identifier_token)
     SemanticEnvironment* env = NULL;
     if (state_stack.Size())
         env = state_stack.Top();
+
+    // First check method type parameters if we're in a method context
+    MethodSymbol* current_method = ThisMethod();
+    if (current_method)
+    {
+        for (unsigned i = 0; i < current_method -> NumTypeParameters(); i++)
+        {
+            TypeParameterSymbol* type_param = current_method -> TypeParameter(i);
+            if (type_param -> name_symbol == name_symbol)
+            {
+                // Found a method type parameter - return its erased type
+                TypeSymbol* erased = type_param -> ErasedType();
+                // If unbounded, default to Object
+                return erased ? erased : control.Object();
+            }
+        }
+    }
+
     for ( ; env; env = env -> previous)
     {
+        // Check if this name matches a type parameter of the enclosing type
+        TypeSymbol* enclosing_type = env -> Type();
+        for (unsigned i = 0; i < enclosing_type -> NumTypeParameters(); i++)
+        {
+            TypeParameterSymbol* type_param = enclosing_type -> TypeParameter(i);
+            if (type_param -> name_symbol == name_symbol)
+            {
+                // Found a type parameter - return its erased type
+                // TODO: We should return a Type wrapper with TYPE_PARAMETER kind
+                // For now, just return the erased type to keep things working
+                TypeSymbol* erased = type_param -> ErasedType();
+                // If unbounded, default to Object
+                return erased ? erased : control.Object();
+            }
+        }
+
         // Search for local types, which are always accessible.
         type = env -> symbol_table.FindTypeSymbol(name_symbol);
         if (type)
@@ -3914,8 +4954,31 @@ void Semantic::ProcessType(AstType* type_expr)
     AstWildcard* wildcard_type = actual_type -> WildcardCast();
     if (wildcard_type)
     {
-        ReportSemError(SemanticError::WILDCARD_UNSUPPORTED, type_expr);
-        type_expr -> symbol = control.no_type;
+        // Process wildcard bounds if present
+        if (wildcard_type -> bounds_opt)
+        {
+            ProcessType(wildcard_type -> bounds_opt);
+        }
+
+        // For type erasure, wildcards erase to their upper bound
+        // ? -> Object
+        // ? extends Number -> Number
+        // ? super Integer -> Object
+        TypeSymbol* wildcard_erasure;
+        if (wildcard_type -> extends_token_opt && wildcard_type -> bounds_opt)
+        {
+            // ? extends T -> erases to T
+            wildcard_erasure = wildcard_type -> bounds_opt -> symbol;
+        }
+        else
+        {
+            // ? or ? super T -> erases to Object
+            wildcard_erasure = control.Object();
+        }
+
+        if (array_type)
+            wildcard_erasure = wildcard_erasure -> GetArrayType(this, array_type -> NumBrackets());
+        type_expr -> symbol = wildcard_erasure;
         return;
     }
     assert(name || primitive_type);
@@ -3939,11 +5002,17 @@ void Semantic::ProcessType(AstType* type_expr)
         else type = MustFindType(name -> name);
         if (name -> type_arguments_opt)
         {
-            // TODO: Add generics support for 1.5.
-            ReportSemError(SemanticError::TYPE_ARGUMENTS_UNSUPPORTED,
-                           name -> type_arguments_opt,
-                           type -> ContainingPackageName(),
-                           type -> ExternalName());
+            name -> parameterized_type = ProcessTypeArguments(type, name -> type_arguments_opt);
+        }
+        else if (type -> IsGeneric() && control.option.source >= JikesOption::SDK1_5)
+        {
+            // Raw type usage: generic type used without type arguments
+            // This is legal but generates unchecked warnings
+            // Example: List instead of List<String>
+            ReportSemError(SemanticError::UNCHECKED_TYPE_CONVERSION,
+                          name,
+                          type -> ContainingPackageName(),
+                          type -> ExternalName());
         }
     }
     if (type -> Bad() && NumErrors() == error_count)
@@ -4143,13 +5212,20 @@ void Semantic::ProcessStaticInitializers(AstClassBody* class_body)
     // is magically implemented by bytecode.cpp, rather than adding all the AST
     // structure to the block of the static initializer.
     //
+    TypeSymbol* this_type = ThisType();
+
+    // Enum types need static initializers for enum constants even if there
+    // are no explicit static initializers or class variables
+    bool is_enum_with_constants = this_type -> IsEnum() && class_body -> owner &&
+                                   class_body -> owner -> EnumDeclarationCast();
+
     if (class_body -> NumStaticInitializers() == 0 &&
-        class_body -> NumClassVariables() == 0)
+        class_body -> NumClassVariables() == 0 &&
+        !is_enum_with_constants)
     {
         return;
     }
 
-    TypeSymbol* this_type = ThisType();
     LocalBlockStack().max_size = 1;
     assert(FinalFields());
 
@@ -4161,7 +5237,107 @@ void Semantic::ProcessStaticInitializers(AstClassBody* class_body)
     {
         estimate += class_body -> ClassVariable(i) -> NumVariableDeclarators();
     }
+
+    // For enums, add space for enum constant initializations
+    if (this_type -> IsEnum() && class_body -> owner)
+    {
+        AstEnumDeclaration* enum_decl = class_body -> owner -> EnumDeclarationCast();
+        if (enum_decl)
+        {
+            estimate += enum_decl -> NumEnumConstants();
+        }
+    }
+
     MethodSymbol* init_method = GetStaticInitializerMethod(estimate);
+
+    //
+    // For enum types, initialize enum constants first
+    //
+    if (this_type -> IsEnum() && class_body -> owner)
+    {
+        AstEnumDeclaration* enum_decl = class_body -> owner -> EnumDeclarationCast();
+        if (enum_decl && enum_decl -> NumEnumConstants() > 0)
+        {
+            StoragePool* ast_pool = compilation_unit -> ast_pool;
+            TokenIndex loc = class_body -> identifier_token;
+            AstMethodDeclaration* declaration =
+                (AstMethodDeclaration*) init_method -> declaration;
+
+            assert(declaration && "init_method declaration is null");
+            assert(declaration -> method_body_opt && "method_body_opt is null");
+
+            for (unsigned i = 0; i < enum_decl -> NumEnumConstants(); i++)
+            {
+                AstEnumConstant* enum_constant = enum_decl -> EnumConstant(i);
+                VariableSymbol* field_symbol = enum_constant -> field_symbol;
+
+                if (field_symbol)
+                {
+                    // Create: CONSTANT_NAME = new EnumType("CONSTANT_NAME", ordinal)
+
+                    // Left side: field reference
+                    AstName* field_ref = ast_pool -> GenName(enum_constant -> identifier_token);
+                    field_ref -> symbol = field_symbol;
+
+                    // Right side: new EnumType("name", ordinal)
+                    AstClassCreationExpression* creation = ast_pool -> GenClassCreationExpression();
+                    creation -> new_token = loc;
+                    AstName* type_name = ast_pool -> GenName(loc);
+                    type_name -> symbol = this_type;
+                    creation -> class_type = ast_pool -> GenTypeName(type_name);
+                    creation -> class_type -> symbol = this_type;
+
+                    // Arguments: ("CONSTANT_NAME", ordinal)
+                    creation -> arguments = ast_pool -> GenArguments(loc, loc);
+                    creation -> arguments -> AllocateArguments(2);
+
+                    // String name argument - create string literal
+                    const NameSymbol* name_symbol = field_symbol -> Identity();
+                    AstStringLiteral* name_arg = ast_pool -> GenStringLiteral(loc);
+                    name_arg -> value = name_symbol -> Utf8_literal;
+                    name_arg -> symbol = control.String();
+                    creation -> arguments -> AddArgument(name_arg);
+
+                    // int ordinal argument - create integer literal
+                    AstIntegerLiteral* ordinal_arg = ast_pool -> GenIntegerLiteral(loc);
+                    ordinal_arg -> value = control.int_pool.FindOrInsert(enum_constant -> ordinal);
+                    ordinal_arg -> symbol = control.int_type;
+                    creation -> arguments -> AddArgument(ordinal_arg);
+
+                    // Set the constructor symbol (not the type!)
+                    // For enums, we need the private constructor with (String, int) parameters
+                    // Find it by iterating through all methods in the type
+                    MethodSymbol* constructor = NULL;
+                    for (unsigned m = 0; m < this_type -> NumMethodSymbols(); m++)
+                    {
+                        MethodSymbol* method = this_type -> MethodSym(m);
+                        if (method -> Identity() == control.init_name_symbol &&
+                            method -> NumFormalParameters() == 2)
+                        {
+                            constructor = method;
+                            break;
+                        }
+                    }
+                    creation -> symbol = constructor;
+
+                    // Create assignment: field = creation
+                    AstAssignmentExpression* assignment = ast_pool -> GenAssignmentExpression(
+                        AstAssignmentExpression::SIMPLE_EQUAL, loc);
+                    assignment -> left_hand_side = field_ref;
+                    assignment -> expression = creation;
+                    assignment -> symbol = this_type;
+
+                    // Wrap in expression statement
+                    AstExpressionStatement* stmt = ast_pool -> GenExpressionStatement();
+                    stmt -> expression = assignment;
+                    stmt -> semicolon_token_opt = loc;
+
+                    // Add to static initializer
+                    declaration -> method_body_opt -> AddStatement(stmt);
+                }
+            }
+        }
+    }
 
     //
     // The static initializers and class variable initializers are executed
@@ -4204,6 +5380,11 @@ void Semantic::ProcessStaticInitializers(AstClassBody* class_body)
     for (unsigned l = 0; l < FinalFields() -> Length(); l++)
     {
         VariableSymbol* final_var = (*FinalFields())[l];
+
+        // Enum constants are static final but initialized in <clinit>
+        if (final_var -> ACC_ENUM())
+            continue;
+
         if (final_var -> ACC_STATIC() &&
             ! DefinitelyAssignedVariables() -> da_set[l])
         {
